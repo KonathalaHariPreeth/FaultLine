@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""FaultLine Headless CLI — local GraphRAG triage, blast-radius, and bug auditing."""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import networkx as nx
+
+from src.llm.generator import list_local_models
+from src.llm.repo_scanner import (
+    SEVERITY_ORDER,
+    build_markdown_report,
+    build_sarif_report,
+    detect_git_changed_files,
+    is_logic_code_file,
+    rank_files_by_risk,
+    run_full_repo_scan,
+)
+from src.parser.ast_parser import ParsedRepository, parse_repository
+from src.retrieval.blast_radius import compute_blast_radius
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _try_existing_graph_builder(parsed: ParsedRepository) -> nx.DiGraph | None:
+    """Use the project's native Knowledge Graph builder when available."""
+    candidates = [
+        ("src.retrieval.knowledge_graph", ("CodeKnowledgeGraph", "KnowledgeGraph", "build_knowledge_graph", "build_graph")),
+        ("src.retrieval.graph_builder", ("CodeKnowledgeGraph", "KnowledgeGraph", "build_knowledge_graph", "build_graph")),
+        ("src.retrieval.code_graph", ("CodeGraph", "CodeKnowledgeGraph", "build_code_graph", "build_graph")),
+        ("src.retrieval.graph_store", ("CodeGraphStore", "GraphStore", "build_graph")),
+    ]
+    for mod_name, attr_names in candidates:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for attr in attr_names:
+            obj = getattr(mod, attr, None)
+            if obj is None:
+                continue
+            try:
+                if isinstance(obj, type):
+                    inst = obj()
+                    for method_name in ("build_from_parsed_repo", "build", "from_parsed_repo", "add_parsed_repo"):
+                        if hasattr(inst, method_name):
+                            getattr(inst, method_name)(parsed)
+                            break
+                    g = getattr(inst, "graph", inst)
+                else:
+                    res = obj(parsed)
+                    g = getattr(res, "graph", res)
+                if isinstance(g, (nx.DiGraph, nx.Graph)) and g.number_of_nodes() > 0:
+                    return g
+            except Exception:
+                continue
+    return None
+
+
+def _build_graph_fallback(parsed: ParsedRepository) -> nx.DiGraph:
+    """Build a NetworkX DiGraph directly from ParsedRepository nodes/edges."""
+    g = nx.DiGraph()
+    by_name: dict[str, list[str]] = defaultdict(list)
+
+    for node in parsed.nodes:
+        code = getattr(node, "source_code", "") or getattr(node, "code", "") or ""
+        g.add_node(
+            node.node_id,
+            name=node.name,
+            node_type=node.node_type,
+            file_path=node.file_path,
+            start_line=int(getattr(node, "start_line", 1) or 1),
+            end_line=int(getattr(node, "end_line", 1) or 1),
+            signature=getattr(node, "signature", "") or "",
+            docstring=getattr(node, "docstring", "") or "",
+            parent_id=getattr(node, "parent_id", None) or "",
+            code=code,
+            source_code=code,
+        )
+        if node.node_type in ("function", "method", "class") and node.name:
+            by_name[node.name].append(node.node_id)
+
+    # Add explicit parsed edges if present
+    has_calls = False
+    for edge in getattr(parsed, "edges", []) or []:
+        if isinstance(edge, tuple) and len(edge) >= 2:
+            src, dst = edge[0], edge[1]
+            rel = edge[2] if len(edge) >= 3 else "CALLS"
+        elif isinstance(edge, dict):
+            src = edge.get("source") or edge.get("src") or edge.get("from_id")
+            dst = edge.get("target") or edge.get("dst") or edge.get("to_id")
+            rel = edge.get("relation") or edge.get("edge_type") or "CALLS"
+        else:
+            src = getattr(edge, "source", None) or getattr(edge, "src", None) or getattr(edge, "from_id", None)
+            dst = getattr(edge, "target", None) or getattr(edge, "dst", None) or getattr(edge, "to_id", None)
+            rel = getattr(edge, "relation", None) or getattr(edge, "edge_type", None) or "CALLS"
+        if src and dst and src in g and dst in g:
+            g.add_edge(src, dst, relation=str(rel))
+            if str(rel).upper() == "CALLS":
+                has_calls = True
+
+    # Ensure DEFINES edges and resolve CALLS from node.calls if needed
+    for node in parsed.nodes:
+        parent_id = getattr(node, "parent_id", None)
+        if parent_id and parent_id in g and not g.has_edge(parent_id, node.node_id):
+            g.add_edge(parent_id, node.node_id, relation="DEFINES")
+
+        if not has_calls:
+            for called in getattr(node, "calls", None) or []:
+                short = str(called).split(".")[-1]
+                targets = by_name.get(short, [])
+                if not targets:
+                    continue
+                same_file = [t for t in targets if g.nodes[t].get("file_path") == node.file_path]
+                chosen = same_file[0] if same_file else (targets[0] if len(targets) <= 3 else None)
+                if chosen and chosen != node.node_id:
+                    g.add_edge(node.node_id, chosen, relation="CALLS")
+
+    return g
+
+
+def load_repo_state(repo_path: str | Path) -> dict[str, Any]:
+    target = Path(repo_path).resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"Repository path does not exist: {target}")
+
+    parsed = parse_repository(target)
+    graph = _try_existing_graph_builder(parsed) or _build_graph_fallback(parsed)
+    return {
+        "repo_path": str(target),
+        "parsed": parsed,
+        "graph": graph,
+    }
+
+
+def _pick_default_model(requested: str | None) -> str:
+    if requested:
+        return requested
+    models = list_local_models()
+    if not models:
+        raise RuntimeError(
+            "No local Ollama models found. Start Ollama and pull a model (e.g., `ollama pull qwen2.5-coder:3b`)."
+        )
+    for hint in ("qwen2.5-coder:3b", "e2b", "3b", "4b", "1.5b"):
+        match = next((m for m in models if hint in m.lower()), None)
+        if match:
+            return match
+    return models[0]
+
+
+def cmd_triage(args: argparse.Namespace) -> int:
+    repo_state = load_repo_state(args.repo)
+    ranked = rank_files_by_risk(repo_state, include_non_code=args.include_non_code)
+
+    if args.json:
+        payload = [{"file_path": f, "risk_score": s} for f, s in ranked[: args.top]]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    graph = repo_state["graph"]
+    print(f"FaultLine Risk Triage | {repo_state['repo_path']}")
+    print(f"Graph: {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges | Ranked logic files: {len(ranked)}\n")
+    if not ranked:
+        print("No scannable logic files found.")
+        return 0
+
+    print(f"{'Rank':<6}{'Risk':<8}File")
+    print("-" * 64)
+    for idx, (fpath, score) in enumerate(ranked[: args.top], start=1):
+        print(f"#{idx:<5}{score:<8}{fpath}")
+    return 0
+
+
+def cmd_blast_radius(args: argparse.Namespace) -> int:
+    repo_state = load_repo_state(args.repo)
+    report = compute_blast_radius(
+        repo_state,
+        target=args.target,
+        max_depth=args.depth,
+        include_imports=not args.calls_only,
+    )
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+        return 1 if report.error else 0
+
+    if report.error:
+        print(f"[ERROR] {report.error}", file=sys.stderr)
+        return 1
+
+    print(f"FaultLine Blast-Radius Analysis | Target: {report.query}")
+    print(f"Risk Level: {report.risk_level} | Impacted Files: {len(report.impacted_files)} | Upstream Symbols: {len(report.impacted_nodes)}")
+    print(f"Seed Nodes ({len(report.seed_nodes)}): {', '.join(report.seed_nodes[:5])}")
+    if len(report.seed_nodes) > 5:
+        print(f"  ... (+{len(report.seed_nodes) - 5} more in target file)")
+    print()
+
+    if not report.impacted_nodes:
+        print("No upstream callers or importers detected within the graph.")
+        return 0
+
+    print(f"{'Hop':<5}{'Rel':<9}{'File & Line':<42}Symbol")
+    print("-" * 82)
+    for item in report.impacted_nodes:
+        loc = f"{item.file_path}:L{item.start_line}"
+        print(f"{item.hop:<5}{item.relation:<9}{loc:<42}{item.name}")
+
+    print("\nImpacted External Files:")
+    if report.impacted_files:
+        for f in report.impacted_files:
+            print(f"  - {f}")
+    else:
+        print("  (impact contained within seed file)")
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    repo_state = load_repo_state(args.repo)
+    model = _pick_default_model(args.model)
+
+    mode = args.mode
+    if mode == "diff":
+        diff_info = detect_git_changed_files(
+            repo_state,
+            base_ref=args.base_ref,
+            include_untracked=not args.no_untracked,
+        )
+        if diff_info["error"]:
+            print(f"[ERROR] Git Diff unavailable: {diff_info['error']}", file=sys.stderr)
+            return 1
+        targets = [f for f in diff_info["matched_scannable"] if is_logic_code_file(f)]
+        mode_tag = f"git-diff:{args.base_ref}"
+    elif mode == "deep":
+        targets = [f for f, _ in rank_files_by_risk(repo_state, include_non_code=False)]
+        mode_tag = "deep"
+    else:
+        ranked = rank_files_by_risk(repo_state, include_non_code=False)
+        targets = [f for f, _ in ranked[: args.top]]
+        mode_tag = f"smart-top-{args.top}"
+
+    if not targets:
+        print(f"FaultLine ({mode_tag}): No matching files to scan.")
+        return 0
+
+    print(f"FaultLine Scan | Mode: {mode_tag} | Model: {model} | Files: {len(targets)}")
+
+    def _on_progress(step: int, total: int, fpath: str, from_cache: bool) -> None:
+        tag = "cached" if from_cache else "auditing"
+        print(f"  [{step}/{total}] ({tag}) {fpath}", flush=True)
+
+    result = run_full_repo_scan(
+        repo_state=repo_state,
+        model_name=model,
+        selected_files=targets,
+        include_graph_context=not args.no_graph,
+        use_thinking=args.think,
+        use_cache=not args.no_cache,
+        progress_cb=_on_progress,
+        scan_mode=mode_tag,
+    )
+
+    print()
+    print(
+        f"Completed in {result.duration_sec}s | Findings: {len(result.findings)} "
+        f"| Cache hits: {result.cache_hits}/{result.chunks_scanned}"
+    )
+
+    if result.findings:
+        print("-" * 82)
+        for i, b in enumerate(result.findings, start=1):
+            print(f"{i}. [{b.severity.upper()}] {b.title}")
+            print(f"   Location: {b.file_path} ({b.lines}) | Symbol: {b.symbol}")
+            print(f"   Why: {b.explanation}")
+            print(f"   Fix: {b.fix}")
+            if b.diff_patch:
+                print("   Diff:")
+                for dline in b.diff_patch.splitlines():
+                    print(f"     {dline}")
+            print()
+
+    if result.errors:
+        print("Errors encountered:", file=sys.stderr)
+        for err in result.errors:
+            print(f"  - {err}", file=sys.stderr)
+
+    if args.md:
+        out_md = Path(args.md)
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        out_md.write_text(build_markdown_report(result), encoding="utf-8")
+        print(f"Saved Markdown report -> {out_md}")
+
+    if args.sarif:
+        out_sarif = Path(args.sarif)
+        out_sarif.parent.mkdir(parents=True, exist_ok=True)
+        out_sarif.write_text(build_sarif_report(result), encoding="utf-8")
+        print(f"Saved SARIF 2.1.0 report -> {out_sarif}")
+
+    if args.fail_on:
+        threshold = SEVERITY_ORDER[args.fail_on]
+        breaches = [b for b in result.findings if SEVERITY_ORDER.get(b.severity, 9) <= threshold]
+        if breaches:
+            print(
+                f"CI Gate Failed: {len(breaches)} finding(s) at or above '{args.fail_on}' severity.",
+                file=sys.stderr,
+            )
+            return 2
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="faultline",
+        description="FaultLine — Local-first GraphRAG code triage, blast-radius, and bug scanner.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # triage
+    p_triage = sub.add_parser("triage", help="Rank repository files by static + graph bug risk (zero LLM).")
+    p_triage.add_argument("repo", nargs="?", default=".", help="Path to repository (default: .)")
+    p_triage.add_argument("--top", type=int, default=15, help="Max files to display (default: 15)")
+    p_triage.add_argument("--include-non-code", action="store_true", help="Include configs/docs")
+    p_triage.add_argument("--json", action="store_true", help="Output JSON")
+    p_triage.set_defaults(func=cmd_triage)
+
+    # blast-radius
+    p_br = sub.add_parser("blast-radius", help="Trace upstream callers and impacted files for a symbol or file.")
+    p_br.add_argument("repo", help="Path to repository")
+    p_br.add_argument("target", help="Node ID, file path, or symbol name to inspect")
+    p_br.add_argument("--depth", type=int, default=4, help="Max reverse-BFS hop depth (default: 4)")
+    p_br.add_argument("--calls-only", action="store_true", help="Follow CALLS edges only (ignore IMPORTS)")
+    p_br.add_argument("--json", action="store_true", help="Output JSON")
+    p_br.set_defaults(func=cmd_blast_radius)
+
+    # scan
+    p_scan = sub.add_parser("scan", help="Run a headless Graph-aware Ollama bug scan.")
+    p_scan.add_argument("repo", nargs="?", default=".", help="Path to repository (default: .)")
+    p_scan.add_argument(
+        "--mode",
+        choices=["smart", "deep", "diff"],
+        default="smart",
+        help="smart = top risky files, deep = all logic files, diff = git changed files",
+    )
+    p_scan.add_argument("--top", type=int, default=5, help="Files to audit in smart mode (default: 5)")
+    p_scan.add_argument("--base-ref", default="HEAD", help="Git ref for diff mode (default: HEAD)")
+    p_scan.add_argument("--no-untracked", action="store_true", help="Exclude untracked files in diff mode")
+    p_scan.add_argument("--model", default=None, help="Ollama model name (auto-selects local model if omitted)")
+    p_scan.add_argument("--md", default=None, help="Write Markdown report to path")
+    p_scan.add_argument("--sarif", default=None, help="Write SARIF 2.1.0 report to path")
+    p_scan.add_argument(
+        "--fail-on",
+        choices=["Critical", "High", "Medium", "Low"],
+        default=None,
+        help="Exit with code 2 if any finding meets or exceeds this severity",
+    )
+    p_scan.add_argument("--no-graph", action="store_true", help="Disable 1-hop cross-file callee context")
+    p_scan.add_argument("--no-cache", action="store_true", help="Ignore SHA-256 disk cache")
+    p_scan.add_argument("--think", action="store_true", help="Enable model thinking mode")
+    p_scan.set_defaults(func=cmd_scan)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

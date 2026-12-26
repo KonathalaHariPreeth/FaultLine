@@ -1,0 +1,562 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "FaultLine",
+          "version": "0.4.0",
+          "informationUri": "https://github.com/KonathalaHariPreeth/FaultLine",
+          "rules": [
+            {
+              "id": "FAULTLINE-MEDIUM-incomplete-logic-for-resolving-e",
+              "name": "Incomplete logic for resolving edges",
+              "shortDescription": {
+                "text": "Incomplete logic for resolving edges"
+              },
+              "fullDescription": {
+                "text": "The loop intended to ensure DEFINES edges and resolve CALLS from node.calls is truncated. This suggests incomplete logic, potentially leading to missing edges or incorrect graph structure."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-potential-for-incorrect-model-se",
+              "name": "Potential for incorrect model selection fallback",
+              "shortDescription": {
+                "text": "Potential for incorrect model selection fallback"
+              },
+              "fullDescription": {
+                "text": "If `models` is not empty, the function iterates through hints. If no hint matches, it defaults to `models[0]`. This is acceptable but relies on the first model being a reasonable default. However, if `models` contains models that don't match any hint, it will still return `models[0]`, which might not be the intended behavior if the goal is to find a specific type of model."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-incorrect-handling-of-seed-nodes",
+              "name": "Incorrect handling of seed nodes list slicing",
+              "shortDescription": {
+                "text": "Incorrect handling of seed nodes list slicing"
+              },
+              "fullDescription": {
+                "text": "The code attempts to print the first 5 seed nodes and then indicate if there are more. However, it uses `report.seed_nodes[:5]` which slices the list, and then checks `len(report.seed_nodes) > 5`. If `len(report.seed_nodes)` is exactly 5, it prints the first 5, and the subsequent `if` condition is false, which is correct. However, the logic for printing the remaining nodes is slightly confusing and relies on the list being iterable and indexable, which is fine, but the logic itself is sound for the stated goal."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-incomplete-print-statement-for-d",
+              "name": "Incomplete print statement for diff_patch",
+              "shortDescription": {
+                "text": "Incomplete print statement for diff_patch"
+              },
+              "fullDescription": {
+                "text": "The code snippet for printing the diff patch is incomplete, ending abruptly with `if b.diff_patch:` followed by an unclosed block structure. This will cause a syntax error or runtime issue depending on how the rest of the function is structured."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-uncaught-exception-during-graph-",
+              "name": "Uncaught exception during graph building attempt",
+              "shortDescription": {
+                "text": "Uncaught exception during graph building attempt"
+              },
+              "fullDescription": {
+                "text": "The inner `try...except Exception: continue` block catches exceptions during the execution of `getattr(inst, method_name)(parsed)` or `obj(parsed)`, but it silently continues to the next candidate. If an exception occurs during the execution of a specific builder, it is simply skipped, which might mask underlying configuration or initialization errors."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-unstructured-llm-bug-note",
+              "name": "Unstructured LLM Bug Note",
+              "shortDescription": {
+                "text": "Unstructured LLM Bug Note"
+              },
+              "fullDescription": {
+                "text": "```json\n[\n  {\n    \"severity\": \"Low\",\n    \"symbol\": \"to_dict\",\n    \"lines\": \"L36-L61\",\n    \"title\": \"Potential None value in dictionary output\",\n    \"explanation\": \"If `self.impacted_files` or `self.impacted_nodes` are None, calling `len()` on them will raise a TypeError. This should be handled by checking for None or ensuring they are initialized to empty collections.\",\n    \"fix\": \"Use `len(self.impacted_files or [])` and `len(self.impacted_nodes or [])` to safely handle None inputs.\",\n    \"diff_patch\": \"--- src/retrieval/blast_radius.py\\n+++ src/retrieval/blast_radius.py\\n@@ -10,10 +10,10 @@\\n             \"max_depth\": self.max_depth,\\n             \"risk_level\": self.risk_level,\\n-            \"impacted_file_count\": len(self.impacted_files), \\n-            \"impacted_symbol_count\": len(self.impacted_nodes),\\n+            \\\"impacted_file_count\\\": len(self.impacted_files or []), \\n+         "
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-risk-classification-logic-is-pot",
+              "name": "Risk classification logic is potentially flawed",
+              "shortDescription": {
+                "text": "Risk classification logic is potentially flawed"
+              },
+              "fullDescription": {
+                "text": "The risk classification logic uses cascading `if` statements. If a condition for 'Critical' is met (e.g., `impacted_files >= 5`), it returns 'Critical'. However, if the first condition is false, it proceeds to check the next, which might incorrectly classify a scenario. The structure implies that the checks are mutually exclusive based on the order, but the logic should be structured to ensure the highest severity is caught first, which it is here. The potential issue is that the thresholds are arbitrary and might not align with expected business logic, but structurally, it correctly implements a tiered check."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-MEDIUM-potential-keyerror-when-accessin",
+              "name": "Potential KeyError when accessing graph nodes",
+              "shortDescription": {
+                "text": "Potential KeyError when accessing graph nodes"
+              },
+              "fullDescription": {
+                "text": "The code accesses `graph.nodes[s]` inside the list comprehension for `seed_files` and later inside the main loop using `graph.nodes[src_id]`. If a node `s` or `src_id` exists in `seeds` but is somehow missing from `graph.nodes` (which shouldn't happen if `s in graph` check passes, but defensive coding is needed), this could raise a KeyError. More critically, the logic relies on `s in graph` check for `seed_files` construction, but the subsequent usage relies on `graph.nodes[s]` or `graph.nodes[src_id]` which assumes existence."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "medium"
+                ],
+                "precision": "medium",
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "FAULTLINE-LOW-incomplete-argument-definition-f",
+              "name": "Incomplete argument definition for --model",
+              "shortDescription": {
+                "text": "Incomplete argument definition for --model"
+              },
+              "fullDescription": {
+                "text": "The argument definition for `--model` is truncated mid-line, suggesting the function definition is incomplete or syntactically broken in the provided snippet."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "low"
+                ],
+                "precision": "medium",
+                "security-severity": "2.5"
+              }
+            },
+            {
+              "id": "FAULTLINE-LOW-potential-missing-type-hint-for-",
+              "name": "Potential missing type hint for dictionary values",
+              "shortDescription": {
+                "text": "Potential missing type hint for dictionary values"
+              },
+              "fullDescription": {
+                "text": "The return type hint `dict[str, Any]` is used, but `Any` is not imported. This is a style/linting issue, not a runtime bug, but it's technically incomplete."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "tags": [
+                  "bug",
+                  "faultline",
+                  "graphrag",
+                  "low"
+                ],
+                "precision": "medium",
+                "security-severity": "2.5"
+              }
+            }
+          ]
+        }
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "properties": {
+            "model": "gemma4:e2b",
+            "scanMode": "git-diff:HEAD",
+            "filesScanned": 2,
+            "chunksScanned": 12,
+            "cacheHits": 0,
+            "durationSec": 138.9
+          }
+        }
+      ],
+      "results": [
+        {
+          "ruleId": "FAULTLINE-MEDIUM-incomplete-logic-for-resolving-e",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Incomplete logic for resolving edges (_build_graph_fallback): The loop intended to ensure DEFINES edges and resolve CALLS from node.calls is truncated. This suggests incomplete logic, potentially leading to missing edges or incorrect graph structure.\n\nSuggested Fix: Complete the logic inside the loop to correctly process parent_id and node.calls to add necessary edges to the graph."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cli.py"
+                },
+                "region": {
+                  "startLine": 128,
+                  "endLine": 128
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "f62dd5e3984f530e80b33cd7"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "_build_graph_fallback",
+            "fix": "Complete the logic inside the loop to correctly process parent_id and node.calls to add necessary edges to the graph.",
+            "diff_patch": "...",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-potential-for-incorrect-model-se",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Potential for incorrect model selection fallback (_pick_default_model): If `models` is not empty, the function iterates through hints. If no hint matches, it defaults to `models[0]`. This is acceptable but relies on the first model being a reasonable default. However, if `models` contains models that don't match any hint, it will still return `models[0]`, which might not be the intended behavior if the goal is to find a specific type of model.\n\nSuggested Fix: No immediate critical bug found, but consider logging when the default model is selected."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cli.py"
+                },
+                "region": {
+                  "startLine": 145,
+                  "endLine": 157
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "00a48ee5d59ad7f29af55910"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "_pick_default_model",
+            "fix": "No immediate critical bug found, but consider logging when the default model is selected.",
+            "diff_patch": "",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-incorrect-handling-of-seed-nodes",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Incorrect handling of seed nodes list slicing (cmd_blast_radius): The code attempts to print the first 5 seed nodes and then indicate if there are more. However, it uses `report.seed_nodes[:5]` which slices the list, and then checks `len(report.seed_nodes) > 5`. If `len(report.seed_nodes)` is exactly 5, it prints the first 5, and the subsequent `if` condition is false, which is correct. However, the logic for printing the remaining nodes is slightly confusing and relies on the list being iterable and indexable, which is fine, but the logic itself is sound for the stated goal.\n\nSuggested Fix: No change needed, the logic correctly handles printing the first 5 and indicating if more exist."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cli.py"
+                },
+                "region": {
+                  "startLine": 220,
+                  "endLine": 223
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "6cbc7c59094814ed6465b171"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "cmd_blast_radius",
+            "fix": "No change needed, the logic correctly handles printing the first 5 and indicating if more exist.",
+            "diff_patch": "",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-incomplete-print-statement-for-d",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Incomplete print statement for diff_patch (cmd_scan): The code snippet for printing the diff patch is incomplete, ending abruptly with `if b.diff_patch:` followed by an unclosed block structure. This will cause a syntax error or runtime issue depending on how the rest of the function is structured.\n\nSuggested Fix: Complete the loop structure for printing the diff patch, likely by adding the necessary print statement inside the conditional block."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cli.py"
+                },
+                "region": {
+                  "startLine": 226,
+                  "endLine": 230
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "013426a25e6427d5e0bafe0e"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "cmd_scan",
+            "fix": "Complete the loop structure for printing the diff patch, likely by adding the necessary print statement inside the conditional block.",
+            "diff_patch": "if b.diff_patch:\n    print(f\"   Diff Patch: {b.diff_patch}\")",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-uncaught-exception-during-graph-",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Uncaught exception during graph building attempt (_try_existing_graph_builder): The inner `try...except Exception: continue` block catches exceptions during the execution of `getattr(inst, method_name)(parsed)` or `obj(parsed)`, but it silently continues to the next candidate. If an exception occurs during the execution of a specific builder, it is simply skipped, which might mask underlying configuration or initialization errors.\n\nSuggested Fix: Log the exception within the inner `except` block to aid debugging, or re-raise a more specific exception if the failure is critical."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cli.py"
+                },
+                "region": {
+                  "startLine": 34,
+                  "endLine": 66
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "3d9456f0d9c52070927e0ddb"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "_try_existing_graph_builder",
+            "fix": "Log the exception within the inner `except` block to aid debugging, or re-raise a more specific exception if the failure is critical.",
+            "diff_patch": "```diff\n            except Exception:\n                continue\n```",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-unstructured-llm-bug-note",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Unstructured LLM Bug Note (blast_radius.py): ```json\n[\n  {\n    \"severity\": \"Low\",\n    \"symbol\": \"to_dict\",\n    \"lines\": \"L36-L61\",\n    \"title\": \"Potential None value in dictionary output\",\n    \"explanation\": \"If `self.impacted_files` or `self.impacted_nodes` are None, calling `len()` on them will raise a TypeError. This should be handled by checking for None or ensuring they are initialized to empty collections.\",\n    \"fix\": \"Use `len(self.impacted_files or [])` and `len(self.impacted_nodes or [])` to safely handle None inputs.\",\n    \"diff_patch\": \"--- src/retrieval/blast_radius.py\\n+++ src/retrieval/blast_radius.py\\n@@ -10,10 +10,10 @@\\n             \"max_depth\": self.max_depth,\\n             \"risk_level\": self.risk_level,\\n-            \"impacted_file_count\": len(self.impacted_files), \\n-            \"impacted_symbol_count\": len(self.impacted_nodes),\\n+            \\\"impacted_file_count\\\": len(self.impacted_files or []), \\n+         \n\nSuggested Fix: Review the finding details above."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/retrieval/blast_radius.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "endLine": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "67c12b096c3f69e0adefe7b6"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "blast_radius.py",
+            "fix": "Review the finding details above.",
+            "diff_patch": "",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-risk-classification-logic-is-pot",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Risk classification logic is potentially flawed (_classify_risk): The risk classification logic uses cascading `if` statements. If a condition for 'Critical' is met (e.g., `impacted_files >= 5`), it returns 'Critical'. However, if the first condition is false, it proceeds to check the next, which might incorrectly classify a scenario. The structure implies that the checks are mutually exclusive based on the order, but the logic should be structured to ensure the highest severity is caught first, which it is here. The potential issue is that the thresholds are arbitrary and might not align with expected business logic, but structurally, it correctly implements a tiered check.\n\nSuggested Fix: No structural bug found, but consider consolidating for clarity if thresholds change frequently."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/retrieval/blast_radius.py"
+                },
+                "region": {
+                  "startLine": 117,
+                  "endLine": 124
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "504ee1e19b7d52c8a18cc3d4"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "_classify_risk",
+            "fix": "No structural bug found, but consider consolidating for clarity if thresholds change frequently.",
+            "diff_patch": "",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-MEDIUM-potential-keyerror-when-accessin",
+          "level": "warning",
+          "message": {
+            "text": "[Medium] Potential KeyError when accessing graph nodes (compute_blast_radius): The code accesses `graph.nodes[s]` inside the list comprehension for `seed_files` and later inside the main loop using `graph.nodes[src_id]`. If a node `s` or `src_id` exists in `seeds` but is somehow missing from `graph.nodes` (which shouldn't happen if `s in graph` check passes, but defensive coding is needed), this could raise a KeyError. More critically, the logic relies on `s in graph` check for `seed_files` construction, but the subsequent usage relies on `graph.nodes[s]` or `graph.nodes[src_id]` which assumes existence.\n\nSuggested Fix: Ensure that nodes referenced in `seeds` are guaranteed to be in `graph.nodes` before accessing them, or handle the case where a seed might not map to a node."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/retrieval/blast_radius.py"
+                },
+                "region": {
+                  "startLine": 30,
+                  "endLine": 33
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "a29bafdf12ca51742e4dfb1e"
+          },
+          "properties": {
+            "severity": "Medium",
+            "symbol": "compute_blast_radius",
+            "fix": "Ensure that nodes referenced in `seeds` are guaranteed to be in `graph.nodes` before accessing them, or handle the case where a seed might not map to a node.",
+            "diff_patch": "No immediate fix required based strictly on the provided snippet, but the reliance on `s in graph` check for `seed_files` construction is fragile if `seeds` contains IDs not present in the graph structure.",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-LOW-incomplete-argument-definition-f",
+          "level": "note",
+          "message": {
+            "text": "[Low] Incomplete argument definition for --model (build_parser): The argument definition for `--model` is truncated mid-line, suggesting the function definition is incomplete or syntactically broken in the provided snippet.\n\nSuggested Fix: Complete the definition for the --model argument."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cli.py"
+                },
+                "region": {
+                  "startLine": 320,
+                  "endLine": 370
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "6f780e9ee40ae26237e8d829"
+          },
+          "properties": {
+            "severity": "Low",
+            "symbol": "build_parser",
+            "fix": "Complete the definition for the --model argument.",
+            "diff_patch": "L369-L370\n    p_scan.add_argument(\n        \"--model\", default=None, help=\"Ollama",
+            "model": "gemma4:e2b"
+          }
+        },
+        {
+          "ruleId": "FAULTLINE-LOW-potential-missing-type-hint-for-",
+          "level": "note",
+          "message": {
+            "text": "[Low] Potential missing type hint for dictionary values (BlastRadiusReport.to_dict): The return type hint `dict[str, Any]` is used, but `Any` is not imported. This is a style/linting issue, not a runtime bug, but it's technically incomplete.\n\nSuggested Fix: Import `Any` from `typing` or use `typing.Any` if necessary, or use `dict[str, object]` if Python version allows."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/retrieval/blast_radius.py"
+                },
+                "region": {
+                  "startLine": 30,
+                  "endLine": 45
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "93d8052c927d816bd7cfa825"
+          },
+          "properties": {
+            "severity": "Low",
+            "symbol": "BlastRadiusReport.to_dict",
+            "fix": "Import `Any` from `typing` or use `typing.Any` if necessary, or use `dict[str, object]` if Python version allows.",
+            "diff_patch": "",
+            "model": "gemma4:e2b"
+          }
+        }
+      ]
+    }
+  ]
+}
