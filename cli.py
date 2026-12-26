@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FaultLine Headless CLI — local GraphRAG triage, blast-radius, and bug auditing."""
+"""FaultLine Headless CLI — local GraphRAG triage, blast-radius, PR review, and bug auditing."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ from typing import Any
 
 import networkx as nx
 
+from src.git_hook import install_pre_commit_hook, uninstall_pre_commit_hook
 from src.llm.generator import list_local_models
 from src.llm.repo_scanner import (
     SEVERITY_ORDER,
@@ -19,10 +20,12 @@ from src.llm.repo_scanner import (
     build_sarif_report,
     detect_git_changed_files,
     is_logic_code_file,
+    is_test_file,
     rank_files_by_risk,
     run_full_repo_scan,
 )
 from src.parser.ast_parser import ParsedRepository, parse_repository
+from src.pr_reviewer import RISK_ORDER, generate_pr_review, render_pr_comment, render_pr_sarif
 from src.retrieval.blast_radius import compute_blast_radius
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -89,7 +92,6 @@ def _build_graph_fallback(parsed: ParsedRepository) -> nx.DiGraph:
         if node.node_type in ("function", "method", "class") and node.name:
             by_name[node.name].append(node.node_id)
 
-    # Add explicit parsed edges if present
     has_calls = False
     for edge in getattr(parsed, "edges", []) or []:
         if isinstance(edge, tuple) and len(edge) >= 2:
@@ -108,7 +110,6 @@ def _build_graph_fallback(parsed: ParsedRepository) -> nx.DiGraph:
             if str(rel).upper() == "CALLS":
                 has_calls = True
 
-    # Ensure DEFINES edges and resolve CALLS from node.calls if needed
     for node in parsed.nodes:
         parent_id = getattr(node, "parent_id", None)
         if parent_id and parent_id in g and not g.has_edge(parent_id, node.node_id):
@@ -238,13 +239,17 @@ def cmd_scan(args: argparse.Namespace) -> int:
             print(f"[ERROR] Git Diff unavailable: {diff_info['error']}", file=sys.stderr)
             return 1
         targets = [f for f in diff_info["matched_scannable"] if is_logic_code_file(f)]
+        if not args.include_tests:
+            targets = [f for f in targets if not is_test_file(f)]
         mode_tag = f"git-diff:{args.base_ref}"
     elif mode == "deep":
         targets = [f for f, _ in rank_files_by_risk(repo_state, include_non_code=False)]
+        if not args.include_tests:
+            targets = [f for f in targets if not is_test_file(f)]
         mode_tag = "deep"
     else:
         ranked = rank_files_by_risk(repo_state, include_non_code=False)
-        targets = [f for f, _ in ranked[: args.top]]
+        targets = [f for f, _ in ranked if args.include_tests or not is_test_file(f)][: args.top]
         mode_tag = f"smart-top-{args.top}"
 
     if not targets:
@@ -317,10 +322,82 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_install_hook(args: argparse.Namespace) -> int:
+    res = install_pre_commit_hook(
+        repo_path=args.repo,
+        fail_on=args.fail_on,
+        model=args.model,
+        include_untracked=args.include_untracked,
+        force=args.force,
+    )
+    stream = sys.stdout if res["ok"] else sys.stderr
+    print(res["message"], file=stream)
+    return 0 if res["ok"] else 1
+
+
+def cmd_uninstall_hook(args: argparse.Namespace) -> int:
+    res = uninstall_pre_commit_hook(repo_path=args.repo, force=args.force)
+    stream = sys.stdout if res["ok"] else sys.stderr
+    print(res["message"], file=stream)
+    return 0 if res["ok"] else 1
+
+
+def cmd_pr_review(args: argparse.Namespace) -> int:
+    repo_state = load_repo_state(args.repo)
+    report = generate_pr_review(
+        repo_state=repo_state,
+        base_ref=args.base_ref,
+        max_depth=args.depth,
+        include_untracked=args.include_untracked,
+        llm_provider=args.llm,
+        model=args.model,
+        max_llm_files=args.max_llm_files,
+    )
+
+    comment_md = render_pr_comment(report)
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(comment_md, encoding="utf-8")
+        print(f"Saved PR review comment -> {out_path}")
+
+    if args.sarif:
+        sarif_path = Path(args.sarif)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(render_pr_sarif(report), encoding="utf-8")
+        print(f"Saved SARIF 2.1.0 report -> {sarif_path}")
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    elif not args.out:
+        print(comment_md)
+
+    if args.fail_on and report.findings:
+        threshold = SEVERITY_ORDER[args.fail_on]
+        breaches = [b for b in report.findings if SEVERITY_ORDER.get(b.severity, 9) <= threshold]
+        if breaches:
+            print(
+                f"CI Gate Failed: {len(breaches)} finding(s) at or above '{args.fail_on}' severity.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.fail_on_blast:
+        if RISK_ORDER.get(report.overall_blast_risk, 9) <= RISK_ORDER[args.fail_on_blast]:
+            print(
+                f"CI Gate Failed: PR blast risk '{report.overall_blast_risk}' meets or exceeds '{args.fail_on_blast}'.",
+                file=sys.stderr,
+            )
+            return 2
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="faultline",
-        description="FaultLine — Local-first GraphRAG code triage, blast-radius, and bug scanner.",
+        description="FaultLine — Local-first GraphRAG code triage, blast-radius, PR review, and bug scanner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -353,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--top", type=int, default=5, help="Files to audit in smart mode (default: 5)")
     p_scan.add_argument("--base-ref", default="HEAD", help="Git ref for diff mode (default: HEAD)")
     p_scan.add_argument("--no-untracked", action="store_true", help="Exclude untracked files in diff mode")
+    p_scan.add_argument("--include-tests", action="store_true", help="Include test files in scan")
     p_scan.add_argument("--model", default=None, help="Ollama model name (auto-selects local model if omitted)")
     p_scan.add_argument("--md", default=None, help="Write Markdown report to path")
     p_scan.add_argument("--sarif", default=None, help="Write SARIF 2.1.0 report to path")
@@ -366,6 +444,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--no-cache", action="store_true", help="Ignore SHA-256 disk cache")
     p_scan.add_argument("--think", action="store_true", help="Enable model thinking mode")
     p_scan.set_defaults(func=cmd_scan)
+
+    # install-hook
+    p_ih = sub.add_parser("install-hook", help="Install a Git pre-commit hook that runs FaultLine diff scans.")
+    p_ih.add_argument("repo", nargs="?", default=".", help="Path to Git repository (default: .)")
+    p_ih.add_argument(
+        "--fail-on",
+        choices=["Critical", "High", "Medium", "Low"],
+        default="High",
+        help="Block commit if findings meet or exceed this severity (default: High)",
+    )
+    p_ih.add_argument("--model", default=None, help="Pin a specific Ollama model for pre-commit scans")
+    p_ih.add_argument("--include-untracked", action="store_true", help="Also scan untracked files")
+    p_ih.add_argument("--force", action="store_true", help="Overwrite an existing custom pre-commit hook")
+    p_ih.set_defaults(func=cmd_install_hook)
+
+    # uninstall-hook
+    p_uh = sub.add_parser("uninstall-hook", help="Remove the FaultLine-managed Git pre-commit hook.")
+    p_uh.add_argument("repo", nargs="?", default=".", help="Path to Git repository (default: .)")
+    p_uh.add_argument("--force", action="store_true", help="Remove even if not managed by FaultLine")
+    p_uh.set_defaults(func=cmd_uninstall_hook)
+
+    # pr-review
+    p_pr = sub.add_parser(
+        "pr-review",
+        help="Generate a CodeRabbit-style PR review comment (triage + blast-radius + optional LLM).",
+    )
+    p_pr.add_argument("repo", nargs="?", default=".", help="Path to Git repository (default: .)")
+    p_pr.add_argument("--base-ref", default="HEAD~1", help="Base Git ref to diff against (default: HEAD~1)")
+    p_pr.add_argument("--depth", type=int, default=4, help="Max reverse-BFS blast-radius depth (default: 4)")
+    p_pr.add_argument("--include-untracked", action="store_true", help="Include untracked working-tree files")
+    p_pr.add_argument(
+        "--llm",
+        choices=["none", "auto", "ollama", "gemini", "openai"],
+        default="none",
+        help="Optional LLM audit backend (default: none; auto uses GEMINI_API_KEY/OPENAI_API_KEY if set)",
+    )
+    p_pr.add_argument("--model", default=None, help="Override LLM model name")
+    p_pr.add_argument("--max-llm-files", type=int, default=8, help="Max changed files sent to LLM (default: 8)")
+    p_pr.add_argument("--out", default=None, help="Write Markdown PR comment to path")
+    p_pr.add_argument("--sarif", default=None, help="Write SARIF 2.1.0 report to path")
+    p_pr.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
+    p_pr.add_argument(
+        "--fail-on",
+        choices=["Critical", "High", "Medium", "Low"],
+        default=None,
+        help="Exit 2 if any LLM finding meets or exceeds this severity",
+    )
+    p_pr.add_argument(
+        "--fail-on-blast",
+        choices=["Critical", "High", "Medium", "Low"],
+        default=None,
+        help="Exit 2 if PR blast-radius risk meets or exceeds this level",
+    )
+    p_pr.set_defaults(func=cmd_pr_review)
 
     return parser
 

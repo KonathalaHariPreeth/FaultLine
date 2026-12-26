@@ -375,3 +375,58 @@ def test_mcp_tool_helpers_triage_and_blast_radius(tmp_path: Path) -> None:
     br = tool_blast_radius(str(tmp_path), target="compute_ratio", max_depth=3)
     assert br["error"] is None
     assert any(n["name"] == "run" for n in br["impacted_nodes"])
+
+
+def test_pr_review_generates_coderabbit_comment_and_sarif(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git executable not installed")
+
+    from src.pr_reviewer import PR_COMMENT_MARKER
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
+
+    (tmp_path / "billing.py").write_text(
+        "def calc_fee(amount, pct):\n    return amount * pct\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.py").write_text(
+        "from billing import calc_fee\n\n"
+        "def charge(amount):\n    return calc_fee(amount, 0.05)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Create a feature branch and modify billing.py
+    subprocess.run(["git", "checkout", "-b", "feat/update-fee"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "billing.py").write_text(
+        "def calc_fee(amount, pct):\n    return amount / pct\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "billing.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "change fee formula"], cwd=tmp_path, check=True, capture_output=True)
+
+    out_md = tmp_path / "pr_comment.md"
+    out_sarif = tmp_path / "pr_review.sarif"
+    rc = cli.main(
+        [
+            "pr-review",
+            str(tmp_path),
+            "--base-ref",
+            "main",
+            "--out",
+            str(out_md),
+            "--sarif",
+            str(out_sarif),
+        ]
+    )
+    assert rc == 0
+    md_text = out_md.read_text(encoding="utf-8")
+    assert PR_COMMENT_MARKER in md_text
+    assert "billing.py" in md_text
+    assert "charge" in md_text
+
+    sarif_data = json.loads(out_sarif.read_text(encoding="utf-8"))
+    assert sarif_data["version"] == "2.1.0"
