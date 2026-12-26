@@ -321,3 +321,35 @@ def test_install_and_uninstall_pre_commit_hook(tmp_path: Path) -> None:
     assert blocked["ok"] is False
     forced = install_pre_commit_hook(tmp_path, force=True)
     assert forced["ok"] is True
+
+
+def test_auto_patcher_applies_on_pass_and_reverts_on_failure(tmp_path: Path) -> None:
+    from src.llm.auto_patcher import apply_and_verify_patch
+
+    src_file = tmp_path / "calc.py"
+    original = "def safe_div(a, b):\n    return a / b\n"
+    src_file.write_text(original, encoding="utf-8")
+
+    (tmp_path / "test_calc.py").write_text(
+        "from calc import safe_div\n\n"
+        "def test_zero():\n"
+        "    assert safe_div(10, 0) == 0.0\n",
+        encoding="utf-8",
+    )
+
+    # 1. Good patch -> tests pass, patch kept
+    good_diff = "-    return a / b\n+    return 0.0 if b == 0 else a / b"
+    ok = apply_and_verify_patch(tmp_path, "calc.py", good_diff)
+    assert ok.applied is True
+    assert ok.verified is True
+    assert ok.reverted is False
+    assert "if b == 0" in src_file.read_text(encoding="utf-8")
+
+    # 2. Bad patch -> tests fail, file auto-reverted to previous state
+    before_bad = src_file.read_text(encoding="utf-8")
+    bad_diff = "-    return 0.0 if b == 0 else a / b\n+    return -1.0"
+    fail = apply_and_verify_patch(tmp_path, "calc.py", bad_diff)
+    assert fail.applied is True
+    assert fail.verified is False
+    assert fail.reverted is True
+    assert src_file.read_text(encoding="utf-8") == before_bad

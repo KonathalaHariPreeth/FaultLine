@@ -6,6 +6,7 @@ from typing import Any
 import streamlit as st
 
 from src.llm.generator import list_local_models
+from src.llm.auto_patcher import apply_and_verify_patch
 from src.llm.repo_scanner import (
     BugFinding,
     RepoScanResult,
@@ -13,6 +14,7 @@ from src.llm.repo_scanner import (
     build_sarif_report,
     clear_scan_cache,
     detect_git_changed_files,
+    extract_repo_root,
     is_logic_code_file,
     list_scannable_files,
     rank_files_by_risk,
@@ -286,3 +288,20 @@ def render_full_repo_scan_tab(
             if clean_patch:
                 st.markdown("**Suggested Diff Patch:**")
                 st.code(clean_patch, language="diff")
+                repo_root = extract_repo_root(repo_state)
+                if repo_root is not None:
+                    if st.button(
+                        "?? Apply & Verify with pytest",
+                        key=f"apply_patch_{idx}_{bug.file_path}_{bug.lines}",
+                    ):
+                        with st.spinner(f"Applying patch to {bug.file_path} and running pytest..."):
+                            res = apply_and_verify_patch(repo_root, bug.file_path, clean_patch)
+                        if res.verified:
+                            st.success(res.message)
+                        elif res.reverted:
+                            st.warning(res.message)
+                        else:
+                            st.error(res.message)
+                        if res.test_output:
+                            with st.expander("Test Verification Output", expanded=not res.verified):
+                                st.code(res.test_output, language="text")
