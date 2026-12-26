@@ -353,3 +353,25 @@ def test_auto_patcher_applies_on_pass_and_reverts_on_failure(tmp_path: Path) -> 
     assert fail.verified is False
     assert fail.reverted is True
     assert src_file.read_text(encoding="utf-8") == before_bad
+
+
+def test_mcp_tool_helpers_triage_and_blast_radius(tmp_path: Path) -> None:
+    from mcp_server import tool_blast_radius, tool_triage_repo
+
+    (tmp_path / "core.py").write_text(
+        "def compute_ratio(a, b):\n    return a / b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        "from core import compute_ratio\n\n"
+        "def run(x, y):\n    return compute_ratio(x, y)\n",
+        encoding="utf-8",
+    )
+
+    triage = tool_triage_repo(str(tmp_path), top=5)
+    assert triage["total_ranked"] >= 1
+    assert any(item["file_path"].endswith("core.py") for item in triage["top_risky_files"])
+
+    br = tool_blast_radius(str(tmp_path), target="compute_ratio", max_depth=3)
+    assert br["error"] is None
+    assert any(n["name"] == "run" for n in br["impacted_nodes"])

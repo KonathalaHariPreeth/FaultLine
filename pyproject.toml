@@ -46,9 +46,10 @@ Issues = "https://github.com/KonathalaHariPreeth/FaultLine/issues"
 
 [project.scripts]
 faultline = "cli:main"
+faultline-mcp = "mcp_server:main"
 
 [tool.setuptools]
-py-modules = ["cli", "config", "app"]
+py-modules = ["cli", "config", "app", "mcp_server"]
 
 [tool.setuptools.packages.find]
 where = ["."]
