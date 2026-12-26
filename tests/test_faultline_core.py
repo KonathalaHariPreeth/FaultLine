@@ -291,3 +291,33 @@ def test_cli_triage_and_blast_radius_json(tmp_path: Path, capsys: pytest.Capture
     br_data = json.loads(capsys.readouterr().out)
     assert br_data["error"] is None
     assert any(n["name"] == "run_job" for n in br_data["impacted_nodes"])
+
+
+def test_install_and_uninstall_pre_commit_hook(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git executable not installed")
+
+    from src.git_hook import HOOK_MARKER, install_pre_commit_hook, uninstall_pre_commit_hook
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Install cleanly
+    res = install_pre_commit_hook(tmp_path, fail_on="Critical")
+    assert res["ok"] is True
+    hook_file = Path(res["hook_path"])
+    assert hook_file.exists()
+    content = hook_file.read_text(encoding="utf-8")
+    assert HOOK_MARKER in content
+    assert "--fail-on Critical" in content
+
+    # Uninstall cleanly
+    rem = uninstall_pre_commit_hook(tmp_path)
+    assert rem["ok"] is True
+    assert not hook_file.exists()
+
+    # Refuse to overwrite a custom hook without --force
+    hook_file.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+    blocked = install_pre_commit_hook(tmp_path, force=False)
+    assert blocked["ok"] is False
+    forced = install_pre_commit_hook(tmp_path, force=True)
+    assert forced["ok"] is True
