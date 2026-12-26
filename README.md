@@ -47,3 +47,23 @@ FaultLine/
 ├── requirements.txt
 ├── .gitignore
 └── LICENSE
+
+## ⚡ Headless CLI & CI Integration
+
+Run FaultLine directly from the terminal or CI pipelines without launching Streamlit:
+
+```bash
+# 1. Instant local static + graph risk triage (zero LLM cost)
+python cli.py triage . --top 10
+
+# 2. Trace upstream callers and impacted files before editing a symbol
+python cli.py blast-radius . src/llm/repo_scanner.py --depth 4
+
+# 3. Pre-commit Git Diff bug scan with SARIF 2.1.0 export & CI gate
+python cli.py scan . --mode diff --base-ref HEAD --sarif faultline_report.sarif --fail-on High
+```
+
+### What's New in v0.4.0
+- **128x Faster Re-Indexing:** SHA-256 node diffing in ChromaDB skips unchanged code automatically.
+- **Interactive Blast-Radius HUD:** Toggle **Blast Radius** (or `Shift + Click` any node) in the Neural Graph Explorer to visualize upstream impact ripples by hop distance.
+- **SARIF 2.1.0 & Diff Patches:** Export findings directly to VS Code Problems or GitHub Code Scanning with copy-ready unified `diff` patches.
