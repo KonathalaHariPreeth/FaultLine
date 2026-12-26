@@ -1,0 +1,16 @@
+# Vector Store & Embeddings / Cross-Encoder
+chromadb>=0.5.0
+sentence-transformers>=3.0.0
+
+# Knowledge Graph & Interactive Visualization
+networkx>=3.3
+pyvis>=0.3.2
+
+# Local LLM Client
+ollama>=0.3.0
+
+# Web UI & Utilities
+streamlit>=1.38.0
+pydantic>=2.7.0
+python-dotenv>=1.0.1
+tqdm>=4.66.0

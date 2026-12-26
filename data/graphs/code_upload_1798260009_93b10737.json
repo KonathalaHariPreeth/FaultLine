@@ -1,0 +1,33 @@
+{
+  "repo_path": "D:\\GraphRAG\\data\\uploaded_repos\\upload_1798260009",
+  "nodes": [
+    {
+      "id": "get_data.py",
+      "name": "get_data.py",
+      "node_type": "file",
+      "file_path": "get_data.py",
+      "start_line": 1,
+      "end_line": 14,
+      "signature": "# File: get_data.py",
+      "docstring": "",
+      "source_code": "import requests\nfrom datetime import datetime, timedelta\n\ntoday = datetime.now()\nweek_ago = today - timedelta(days=7)\n\nstart_date = week_ago.strftime('%Y-%m-%d')\nend_date = today.strftime('%Y-%m-%d')\n\n\nurl = f\"https://api.open-meteo.com/v1/forecast?latitude=48.85&longitude=2.35&start_date={start_date}&end_date={end_date}&daily=temperature_2m_max,temperature_2m_min\"\nresponse = requests.get(url)\ndata = response.json()\nprint(data)",
+      "parent_id": null,
+      "imports": [
+        "datetime.datetime",
+        "datetime.timedelta",
+        "requests"
+      ],
+      "calls": [
+        "datetime.now",
+        "print",
+        "requests.get",
+        "response.json",
+        "timedelta",
+        "today.strftime",
+        "week_ago.strftime"
+      ],
+      "bases": []
+    }
+  ],
+  "edges": []
+}
