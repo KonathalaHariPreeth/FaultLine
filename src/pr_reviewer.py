@@ -408,7 +408,7 @@ def generate_pr_review(
 
 
 def render_pr_comment(report: PRReviewReport) -> str:
-    """Render a CodeRabbit-style Markdown PR review comment with in-place update marker."""
+    """Render an automated Markdown PR review comment with in-place update marker."""
     overall_badge = RISK_BADGE.get(report.overall_blast_risk, report.overall_blast_risk)
     total_callers = sum(len(r.blast.impacted_nodes) for r in report.reviewed_files)
     all_ext_files = sorted({f for r in report.reviewed_files for f in r.blast.impacted_files})

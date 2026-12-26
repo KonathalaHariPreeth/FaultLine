@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FaultLine Headless CLI — local GraphRAG triage, blast-radius, PR review, and bug auditing."""
+"""FaultLine Headless CLI — GraphRAG triage, blast-radius, context bundling, PR review, and bug auditing."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,9 @@ from typing import Any
 
 import networkx as nx
 
+from src.context_bundler import build_review_dossier, copy_to_clipboard, render_dossier_markdown
 from src.git_hook import install_pre_commit_hook, uninstall_pre_commit_hook
+from src.llm.auto_patcher import apply_and_verify_patch
 from src.llm.generator import list_local_models
 from src.llm.repo_scanner import (
     SEVERITY_ORDER,
@@ -25,6 +27,11 @@ from src.llm.repo_scanner import (
     run_full_repo_scan,
 )
 from src.parser.ast_parser import ParsedRepository, parse_repository
+from src.platform_adapters import (
+    SUPPORTED_PLATFORMS,
+    install_platform_adapters,
+    remove_platform_adapters,
+)
 from src.pr_reviewer import RISK_ORDER, generate_pr_review, render_pr_comment, render_pr_sarif
 from src.retrieval.blast_radius import compute_blast_radius
 
@@ -394,10 +401,105 @@ def cmd_pr_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bundle(args: argparse.Namespace) -> int:
+    repo_state = load_repo_state(args.repo)
+    mode = "files" if args.files else args.mode
+    dossier = build_review_dossier(
+        repo_state=repo_state,
+        mode=mode,
+        base_ref=args.base_ref,
+        files=args.files,
+        top=args.top,
+        max_depth=args.depth,
+        include_untracked=not args.no_untracked,
+        include_tests=args.include_tests,
+        max_file_chars=args.max_file_chars,
+    )
+
+    if args.format == "json":
+        rendered = json.dumps(dossier.to_dict(), indent=2)
+    else:
+        rendered = render_dossier_markdown(dossier, agent_mode=args.agent_mode)
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        print(f"Saved GraphRAG dossier ({len(dossier.files)} files) -> {out_path}")
+
+    if args.copy:
+        ok, msg = copy_to_clipboard(rendered)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        if not ok:
+            return 1
+
+    if not args.out and not args.copy:
+        print(rendered)
+
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    if args.remove:
+        res = remove_platform_adapters(repo_path=args.repo, target=args.platform)
+    else:
+        res = install_platform_adapters(
+            repo_path=args.repo,
+            target=args.platform,
+            base_ref=args.base_ref,
+        )
+    print(res["message"], file=sys.stdout if res["ok"] else sys.stderr)
+    return 0 if res["ok"] else 1
+
+
+def cmd_apply_patch(args: argparse.Namespace) -> int:
+    diff_text = ""
+    if args.patch_file:
+        if args.patch_file == "-":
+            diff_text = sys.stdin.read()
+        else:
+            diff_text = Path(args.patch_file).read_text(encoding="utf-8")
+    elif args.patch:
+        diff_text = args.patch
+    else:
+        print("[ERROR] Provide either --patch or --patch-file (use '-' for stdin).", file=sys.stderr)
+        return 1
+
+    res = apply_and_verify_patch(
+        repo_root=args.repo,
+        file_path=args.file,
+        diff_patch=diff_text,
+        dry_run=args.dry_run,
+    )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "applied": res.applied,
+                    "verified": res.verified,
+                    "reverted": res.reverted,
+                    "file_path": res.file_path,
+                    "message": res.message,
+                    "test_output": res.test_output,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(res.message)
+        if res.test_output and not res.verified:
+            print(res.test_output, file=sys.stderr)
+
+    if args.dry_run:
+        return 0 if res.applied else 1
+    return 0 if res.verified else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="faultline",
-        description="FaultLine — Local-first GraphRAG code triage, blast-radius, PR review, and bug scanner.",
+        description="FaultLine — Local-first GraphRAG code triage, blast-radius, context bundler, and bug scanner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -445,6 +547,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--think", action="store_true", help="Enable model thinking mode")
     p_scan.set_defaults(func=cmd_scan)
 
+    # bundle
+    p_bundle = sub.add_parser(
+        "bundle",
+        help="Build a zero-LLM GraphRAG review dossier for Antigravity, Claude Code, OpenCode, ChatGPT, or DeepSeek.",
+    )
+    p_bundle.add_argument("repo", nargs="?", default=".", help="Path to repository (default: .)")
+    p_bundle.add_argument(
+        "--mode",
+        choices=["diff", "smart", "files"],
+        default="diff",
+        help="diff = git changed files, smart = top risky files, files = explicit paths (default: diff)",
+    )
+    p_bundle.add_argument("--base-ref", default="HEAD", help="Base Git ref for diff mode (default: HEAD)")
+    p_bundle.add_argument("--files", nargs="+", default=None, help="Explicit relative file paths to bundle")
+    p_bundle.add_argument("--top", type=int, default=5, help="Files to bundle in smart mode (default: 5)")
+    p_bundle.add_argument("--depth", type=int, default=4, help="Max reverse-BFS blast-radius depth (default: 4)")
+    p_bundle.add_argument("--max-file-chars", type=int, default=6000, help="Max chars per file source (default: 6000)")
+    p_bundle.add_argument("--no-untracked", action="store_true", help="Exclude untracked files in diff mode")
+    p_bundle.add_argument("--include-tests", action="store_true", help="Include test files in bundle")
+    p_bundle.add_argument("--format", choices=["md", "json"], default="md", help="Output format (default: md)")
+    p_bundle.add_argument("--agent-mode", action="store_true", help="Include faultline apply-patch instructions for CLI agents")
+    p_bundle.add_argument("--out", default=None, help="Write dossier to file path")
+    p_bundle.add_argument("--copy", action="store_true", help="Copy dossier straight to clipboard (for ChatGPT/DeepSeek)")
+    p_bundle.set_defaults(func=cmd_bundle)
+
+    # setup
+    p_setup = sub.add_parser(
+        "setup",
+        help="Install zero-daemon native slash commands for Antigravity, Claude Code, OpenCode, or Codex.",
+    )
+    p_setup.add_argument(
+        "platform",
+        choices=[*SUPPORTED_PLATFORMS, "all"],
+        help="Target platform (antigravity, claude, opencode, codex, or all)",
+    )
+    p_setup.add_argument("repo", nargs="?", default=".", help="Target repository directory (default: .)")
+    p_setup.add_argument("--base-ref", default="HEAD", help="Default Git base ref for reviews (default: HEAD)")
+    p_setup.add_argument("--remove", action="store_true", help="Remove FaultLine-managed adapters cleanly")
+    p_setup.set_defaults(func=cmd_setup)
+
+    # apply-patch
+    p_ap = sub.add_parser(
+        "apply-patch",
+        help="Apply a unified diff patch, verify with pytest, and auto-revert on test failure.",
+    )
+    p_ap.add_argument("repo", nargs="?", default=".", help="Path to repository (default: .)")
+    p_ap.add_argument("--file", required=True, help="Relative path to target file inside repo")
+    p_ap.add_argument("--patch", default=None, help="Inline unified diff text")
+    p_ap.add_argument("--patch-file", default=None, help="Path to unified diff file (or '-' for stdin)")
+    p_ap.add_argument("--dry-run", action="store_true", help="Check whether the patch matches without modifying disk")
+    p_ap.add_argument("--json", action="store_true", help="Output PatchResult as JSON")
+    p_ap.set_defaults(func=cmd_apply_patch)
+
     # install-hook
     p_ih = sub.add_parser("install-hook", help="Install a Git pre-commit hook that runs FaultLine diff scans.")
     p_ih.add_argument("repo", nargs="?", default=".", help="Path to Git repository (default: .)")
@@ -468,7 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     # pr-review
     p_pr = sub.add_parser(
         "pr-review",
-        help="Generate a CodeRabbit-style PR review comment (triage + blast-radius + optional LLM).",
+        help="Generate an automated PR review comment (triage + blast-radius + optional LLM).",
     )
     p_pr.add_argument("repo", nargs="?", default=".", help="Path to Git repository (default: .)")
     p_pr.add_argument("--base-ref", default="HEAD~1", help="Base Git ref to diff against (default: HEAD~1)")

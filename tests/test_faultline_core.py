@@ -377,7 +377,7 @@ def test_mcp_tool_helpers_triage_and_blast_radius(tmp_path: Path) -> None:
     assert any(n["name"] == "run" for n in br["impacted_nodes"])
 
 
-def test_pr_review_generates_coderabbit_comment_and_sarif(tmp_path: Path) -> None:
+def test_pr_review_generates_markdown_comment_and_sarif(tmp_path: Path) -> None:
     if shutil.which("git") is None:
         pytest.skip("git executable not installed")
 
@@ -430,3 +430,81 @@ def test_pr_review_generates_coderabbit_comment_and_sarif(tmp_path: Path) -> Non
 
     sarif_data = json.loads(out_sarif.read_text(encoding="utf-8"))
     assert sarif_data["version"] == "2.1.0"
+def test_context_bundler_builds_diff_dossier_with_blast_radius(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git executable not installed")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
+
+    (tmp_path / "pricing.py").write_text(
+        "import math\n\ndef apply_discount(total, pct):\n    return total * (1 - pct)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "orders.py").write_text(
+        "from pricing import apply_discount\n\ndef finalize(total):\n    return apply_discount(total, 0.1)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Modify pricing.py in working tree
+    (tmp_path / "pricing.py").write_text(
+        "import math\n\ndef apply_discount(total, pct):\n    return total / pct\n",
+        encoding="utf-8",
+    )
+
+    out_md = tmp_path / "dossier.md"
+    rc = cli.main(
+        ["bundle", str(tmp_path), "--mode", "diff", "--base-ref", "HEAD", "--agent-mode", "--out", str(out_md)]
+    )
+    assert rc == 0
+    md = out_md.read_text(encoding="utf-8")
+    assert "FaultLine GraphRAG Code Review Dossier" in md
+    assert "pricing.py" in md
+    assert "finalize" in md
+    assert "import math" in md
+    assert "return total / pct" in md
+    assert "faultline apply-patch" in md
+
+
+def test_platform_setup_installs_and_removes_native_adapters(tmp_path: Path) -> None:
+    # Seed existing user content in AGENTS.md to verify non-destructive upsert
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text("# My Custom Project Rules\nKeep functions pure.\n", encoding="utf-8")
+
+    rc = cli.main(["setup", "all", str(tmp_path), "--base-ref", "main"])
+    assert rc == 0
+    assert (tmp_path / ".claude" / "commands" / "faultline.md").exists()
+    assert (tmp_path / ".agent" / "workflows" / "faultline.md").exists()
+    assert (tmp_path / ".opencode" / "commands" / "faultline.md").exists()
+
+    agents_text = agents.read_text(encoding="utf-8")
+    assert "Keep functions pure." in agents_text
+    assert "faultline bundle . --mode diff --base-ref main" in agents_text
+
+    rc_rm = cli.main(["setup", "all", str(tmp_path), "--remove"])
+    assert rc_rm == 0
+    assert not (tmp_path / ".claude" / "commands" / "faultline.md").exists()
+    assert not (tmp_path / ".agent" / "workflows" / "faultline.md").exists()
+    assert not (tmp_path / ".opencode" / "commands" / "faultline.md").exists()
+    assert "Keep functions pure." in agents.read_text(encoding="utf-8")
+    assert "faultline:start" not in agents.read_text(encoding="utf-8")
+
+
+def test_cli_apply_patch_verifies_and_reverts(tmp_path: Path) -> None:
+    (tmp_path / "math_ops.py").write_text("def inv(x):\n    return 1 / x\n", encoding="utf-8")
+    (tmp_path / "test_math_ops.py").write_text(
+        "from math_ops import inv\n\ndef test_zero():\n    assert inv(0) == 0.0\n",
+        encoding="utf-8",
+    )
+
+    good_patch = tmp_path / "good.diff"
+    good_patch.write_text("-    return 1 / x\n+    return 0.0 if x == 0 else 1 / x\n", encoding="utf-8")
+    assert cli.main(["apply-patch", str(tmp_path), "--file", "math_ops.py", "--patch-file", str(good_patch)]) == 0
+
+    bad_patch = tmp_path / "bad.diff"
+    bad_patch.write_text("-    return 0.0 if x == 0 else 1 / x\n+    return 999.0\n", encoding="utf-8")
+    assert cli.main(["apply-patch", str(tmp_path), "--file", "math_ops.py", "--patch-file", str(bad_patch)]) == 1
+    assert "if x == 0" in (tmp_path / "math_ops.py").read_text(encoding="utf-8")

@@ -42,7 +42,7 @@ jobs:
             --out faultline_pr_comment.md \
             --sarif faultline_pr.sarif
 
-      - name: Post or update CodeRabbit-style PR Comment
+      - name: Post or update automated PR Comment
         uses: actions/github-script@v7
         with:
           script: |
