@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -13,6 +14,24 @@ import networkx as nx
 import ollama
 
 SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+
+SARIF_LEVEL_MAP = {
+    "Critical": "error",
+    "High": "error",
+    "Medium": "warning",
+    "Low": "note",
+}
+
+SARIF_SECURITY_SCORE_MAP = {
+    "Critical": "9.5",
+    "High": "7.5",
+    "Medium": "5.0",
+    "Low": "2.5",
+}
+
+FAULTLINE_VERSION = "0.4.0"
+FAULTLINE_INFO_URI = "https://github.com/KonathalaHariPreeth/FaultLine"
+PROMPT_CACHE_VERSION = "v2"
 
 CACHE_FILE = Path("ai_cache") / "scan_cache.json"
 
@@ -36,13 +55,14 @@ security vulnerabilities, race conditions, broken edge cases, or mismatched cros
 Do NOT report style nitpicks, formatting, missing docstrings, or speculative issues.
 
 Return ONLY a valid JSON array. If there are no real bugs, return [].
-Each object in the JSON array MUST have these exact keys:
+Each object in the JSON array MUST have these keys:
 - "severity": one of "Critical", "High", "Medium", "Low"
 - "symbol": function, method, class, or section name
 - "lines": line range string like "L12-L24"
 - "title": short 5-10 word bug summary
 - "explanation": concise explanation of why it fails and what breaks
 - "fix": concrete code fix or exact change needed
+- "diff_patch": optional compact unified diff snippet (- old / + new lines), or "" if not applicable
 """
 
 
@@ -55,6 +75,7 @@ class BugFinding:
     title: str
     explanation: str
     fix: str
+    diff_patch: str = ""
 
 
 @dataclass
@@ -66,6 +87,21 @@ class RepoScanResult:
     duration_sec: float
     findings: list[BugFinding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    scan_mode: str = "full"
+
+
+def _finding_from_dict(item: dict[str, Any]) -> BugFinding:
+    """Safely deserialize cached BugFinding dicts across schema versions."""
+    return BugFinding(
+        file_path=str(item.get("file_path", "")),
+        severity=_normalize_severity(str(item.get("severity", "Medium"))),
+        symbol=str(item.get("symbol", "")),
+        lines=str(item.get("lines", "L1")),
+        title=str(item.get("title", "Potential Bug Detected")),
+        explanation=str(item.get("explanation", "")),
+        fix=str(item.get("fix", "")),
+        diff_patch=str(item.get("diff_patch", "") or ""),
+    )
 
 
 def extract_nx_graph(repo_state: Any) -> nx.DiGraph | None:
@@ -95,6 +131,178 @@ def extract_nx_graph(repo_state: Any) -> nx.DiGraph | None:
         if hasattr(obj, "graph") and isinstance(obj.graph, (nx.DiGraph, nx.Graph)):
             return obj.graph
     return None
+
+
+def extract_repo_root(repo_state: Any) -> Path | None:
+    """Locate the indexed repository's root directory on disk, if available."""
+    candidates: list[Any] = []
+    if isinstance(repo_state, (str, Path)):
+        candidates.append(repo_state)
+    elif isinstance(repo_state, dict):
+        for key in ("repo_path", "path", "repo_root", "root", "directory"):
+            if repo_state.get(key):
+                candidates.append(repo_state[key])
+        parsed = repo_state.get("parsed")
+        if parsed is not None and hasattr(parsed, "repo_path"):
+            candidates.append(getattr(parsed, "repo_path"))
+        retriever = repo_state.get("retriever")
+        if retriever is not None:
+            for attr in ("repo_path", "repo_root"):
+                if hasattr(retriever, attr):
+                    candidates.append(getattr(retriever, attr))
+    elif repo_state is not None:
+        for attr in ("repo_path", "path", "repo_root"):
+            if hasattr(repo_state, attr):
+                candidates.append(getattr(repo_state, attr))
+
+    for val in candidates:
+        try:
+            p = Path(str(val)).resolve()
+            if p.exists():
+                return p if p.is_dir() else p.parent
+        except Exception:
+            continue
+    return None
+
+
+def _normalize_rel_path(path_str: str) -> str:
+    return path_str.replace("\\", "/").lstrip("./").strip()
+
+
+def _run_git(repo_root: Path, args: list[str]) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", "git executable not found in PATH."
+    except subprocess.TimeoutExpired:
+        return 124, "", "git command timed out."
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def detect_git_changed_files(
+    repo_state: Any,
+    repo_root: str | Path | None = None,
+    base_ref: str = "HEAD",
+    include_untracked: bool = True,
+) -> dict[str, Any]:
+    """Detect modified/staged/untracked Git files and match them to indexed graph files."""
+    root = Path(repo_root).resolve() if repo_root else extract_repo_root(repo_state)
+    if root is None:
+        return {
+            "is_git_repo": False,
+            "repo_root": "",
+            "base_ref": base_ref,
+            "changed_files": [],
+            "matched_scannable": [],
+            "unmatched_changed": [],
+            "error": "Repository path not found in session state.",
+        }
+
+    rc, top_out, err = _run_git(root, ["rev-parse", "--show-toplevel"])
+    if rc != 0 or not top_out:
+        return {
+            "is_git_repo": False,
+            "repo_root": str(root),
+            "base_ref": base_ref,
+            "changed_files": [],
+            "matched_scannable": [],
+            "unmatched_changed": [],
+            "error": err or "Indexed folder is not a Git repository.",
+        }
+
+    git_root = Path(top_out).resolve()
+    changed_set: set[str] = set()
+
+    # Handle both normal repos and fresh repos with no commits yet
+    head_rc, _, _ = _run_git(git_root, ["rev-parse", "--verify", base_ref])
+    if head_rc == 0:
+        rc_diff, out_diff, err_diff = _run_git(
+            git_root, ["diff", "--name-only", "--diff-filter=ACMR", base_ref]
+        )
+        if rc_diff != 0:
+            return {
+                "is_git_repo": True,
+                "repo_root": str(git_root),
+                "base_ref": base_ref,
+                "changed_files": [],
+                "matched_scannable": [],
+                "unmatched_changed": [],
+                "error": err_diff or f"Unable to diff against '{base_ref}'.",
+            }
+        for line in out_diff.splitlines():
+            if line.strip():
+                changed_set.add(_normalize_rel_path(line))
+    else:
+        for git_args in (
+            ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["diff", "--name-only", "--diff-filter=ACMR"],
+        ):
+            _, out_part, _ = _run_git(git_root, git_args)
+            for line in out_part.splitlines():
+                if line.strip():
+                    changed_set.add(_normalize_rel_path(line))
+
+    if include_untracked:
+        _, untracked_out, _ = _run_git(git_root, ["ls-files", "--others", "--exclude-standard"])
+        for line in untracked_out.splitlines():
+            if line.strip():
+                changed_set.add(_normalize_rel_path(line))
+
+    # If the indexed folder is a subdirectory inside a larger Git repo, rebase paths
+    rel_prefix = ""
+    try:
+        sub_rel = root.relative_to(git_root)
+        if str(sub_rel) not in ("", "."):
+            rel_prefix = _normalize_rel_path(str(sub_rel)) + "/"
+    except ValueError:
+        rel_prefix = ""
+
+    normalized_changed: list[str] = []
+    for rel in sorted(changed_set):
+        if rel_prefix:
+            if not rel.startswith(rel_prefix):
+                continue
+            rel = rel[len(rel_prefix) :]
+        normalized_changed.append(rel)
+
+    scannable = list_scannable_files(repo_state)
+    scannable_lookup = {_normalize_rel_path(f): f for f in scannable}
+
+    matched: list[str] = []
+    unmatched: list[str] = []
+    for rel in normalized_changed:
+        hit = scannable_lookup.get(rel)
+        if hit is None:
+            # Fallback suffix match in case graph nodes store absolute paths
+            for norm_s, orig_s in scannable_lookup.items():
+                if norm_s.endswith("/" + rel) or norm_s == rel:
+                    hit = orig_s
+                    break
+        if hit is not None:
+            if hit not in matched:
+                matched.append(hit)
+        else:
+            unmatched.append(rel)
+
+    return {
+        "is_git_repo": True,
+        "repo_root": str(git_root),
+        "base_ref": base_ref,
+        "changed_files": normalized_changed,
+        "matched_scannable": matched,
+        "unmatched_changed": unmatched,
+        "error": None,
+    }
 
 
 def _get_node_code(attrs: dict[str, Any]) -> str:
@@ -192,7 +400,7 @@ def list_scannable_files(repo_state: Any) -> list[str]:
     return sorted(_group_nodes_by_file(graph).keys())
 
 
-def _load_cache() -> dict[str, list[dict[str, str]]]:
+def _load_cache() -> dict[str, list[dict[str, Any]]]:
     if not CACHE_FILE.exists():
         return {}
     try:
@@ -202,7 +410,7 @@ def _load_cache() -> dict[str, list[dict[str, str]]]:
         return {}
 
 
-def _save_cache(cache: dict[str, list[dict[str, str]]]) -> None:
+def _save_cache(cache: dict[str, list[dict[str, Any]]]) -> None:
     try:
         CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
@@ -307,7 +515,7 @@ def _call_ollama(
         "options": {
             "temperature": 0.1,
             "num_ctx": ctx_size,
-            "num_predict": 850 if use_thinking else 500,
+            "num_predict": 900 if use_thinking else 550,
         },
     }
 
@@ -373,6 +581,7 @@ def _parse_findings(raw_text: str, file_path: str) -> list[BugFinding]:
                             title=title or "Potential Bug Detected",
                             explanation=explanation,
                             fix=str(item.get("fix", "Inspect and patch the logic.")).strip(),
+                            diff_patch=str(item.get("diff_patch", "") or "").strip(),
                         )
                     )
                 return parsed
@@ -405,6 +614,7 @@ def run_full_repo_scan(
     use_cache: bool = True,
     progress_cb: Callable[[int, int, str, bool], None] | None = None,
     finding_cb: Callable[[list[BugFinding]], None] | None = None,
+    scan_mode: str = "full",
 ) -> RepoScanResult:
     t0 = time.perf_counter()
     graph = extract_nx_graph(repo_state)
@@ -416,10 +626,14 @@ def run_full_repo_scan(
             cache_hits=0,
             duration_sec=0.0,
             errors=["Could not locate the indexed Knowledge Graph in session state."],
+            scan_mode=scan_mode,
         )
 
     grouped = _group_nodes_by_file(graph)
-    target_files = [f for f in (selected_files or list(grouped.keys())) if f in grouped]
+    if selected_files is None:
+        target_files = list(grouped.keys())
+    else:
+        target_files = [f for f in selected_files if f in grouped]
 
     work_items: list[tuple[str, list[str], str]] = []
     for fpath in target_files:
@@ -427,7 +641,6 @@ def run_full_repo_scan(
             work_items.append((fpath, node_ids, code_block))
 
     cache = _load_cache() if use_cache else {}
-    cache_dirty = False
     cache_hits = 0
 
     findings: list[BugFinding] = []
@@ -445,14 +658,14 @@ def run_full_repo_scan(
             prompt += f"\n\nCROSS-FILE DEPENDENCIES:\n{cross_ctx}"
 
         cache_key = hashlib.sha256(
-            f"{model_name}|think={use_thinking}|{prompt}".encode("utf-8")
+            f"{PROMPT_CACHE_VERSION}|{model_name}|think={use_thinking}|{prompt}".encode("utf-8")
         ).hexdigest()
 
         if use_cache and cache_key in cache:
             cache_hits += 1
             if progress_cb:
                 progress_cb(idx, total_chunks, fpath, True)
-            chunk_findings = [BugFinding(**item) for item in cache[cache_key]]
+            chunk_findings = [_finding_from_dict(item) for item in cache[cache_key]]
             findings.extend(chunk_findings)
             if finding_cb and chunk_findings:
                 finding_cb(chunk_findings)
@@ -473,9 +686,6 @@ def run_full_repo_scan(
         except Exception as exc:
             errors.append(f"{fpath}: {exc}")
 
-    if cache_dirty:
-        _save_cache(cache)
-
     deduped: list[BugFinding] = []
     seen_keys: set[tuple[str, str, str]] = set()
     for b in findings:
@@ -494,14 +704,184 @@ def run_full_repo_scan(
         duration_sec=round(time.perf_counter() - t0, 2),
         findings=deduped,
         errors=errors,
+        scan_mode=scan_mode,
     )
+
+
+def run_git_diff_scan(
+    repo_state: Any,
+    model_name: str,
+    base_ref: str = "HEAD",
+    include_untracked: bool = True,
+    logic_files_only: bool = True,
+    include_graph_context: bool = True,
+    use_thinking: bool = False,
+    use_cache: bool = True,
+    progress_cb: Callable[[int, int, str, bool], None] | None = None,
+    finding_cb: Callable[[list[BugFinding]], None] | None = None,
+) -> RepoScanResult:
+    """Audit only Git-modified files while keeping 1-hop cross-file call graph context."""
+    diff_info = detect_git_changed_files(
+        repo_state,
+        base_ref=base_ref,
+        include_untracked=include_untracked,
+    )
+    if diff_info["error"]:
+        return RepoScanResult(
+            model=model_name,
+            files_scanned=0,
+            chunks_scanned=0,
+            cache_hits=0,
+            duration_sec=0.0,
+            errors=[diff_info["error"]],
+            scan_mode=f"git-diff:{base_ref}",
+        )
+
+    targets = diff_info["matched_scannable"]
+    if logic_files_only:
+        targets = [f for f in targets if is_logic_code_file(f)]
+
+    if not targets:
+        return RepoScanResult(
+            model=model_name,
+            files_scanned=0,
+            chunks_scanned=0,
+            cache_hits=0,
+            duration_sec=0.0,
+            findings=[],
+            errors=[],
+            scan_mode=f"git-diff:{base_ref}",
+        )
+
+    return run_full_repo_scan(
+        repo_state=repo_state,
+        model_name=model_name,
+        selected_files=targets,
+        include_graph_context=include_graph_context,
+        use_thinking=use_thinking,
+        use_cache=use_cache,
+        progress_cb=progress_cb,
+        finding_cb=finding_cb,
+        scan_mode=f"git-diff:{base_ref}",
+    )
+
+
+def _parse_line_range(lines_str: str) -> tuple[int, int]:
+    """Parse 'L12-L24', '12-24', or 'L42' into 1-indexed (start_line, end_line)."""
+    nums = [int(n) for n in re.findall(r"\d+", lines_str or "")]
+    if not nums:
+        return 1, 1
+    start = max(1, nums[0])
+    end = max(start, nums[1]) if len(nums) >= 2 else start
+    return start, end
+
+
+def _make_rule_id(finding: BugFinding) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", finding.title.lower()).strip("-")[:32] or "bug"
+    return f"FAULTLINE-{finding.severity.upper()}-{slug}"
+
+
+def build_sarif_report(result: RepoScanResult) -> str:
+    """Serialize scan findings to SARIF 2.1.0 JSON for GitHub Code Scanning & VS Code."""
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    sarif_results: list[dict[str, Any]] = []
+
+    for b in result.findings:
+        rule_id = _make_rule_id(b)
+        level = SARIF_LEVEL_MAP.get(b.severity, "warning")
+        sec_score = SARIF_SECURITY_SCORE_MAP.get(b.severity, "5.0")
+        start_line, end_line = _parse_line_range(b.lines)
+        uri = _normalize_rel_path(b.file_path)
+
+        if rule_id not in rules_by_id:
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "name": b.title[:64],
+                "shortDescription": {"text": b.title},
+                "fullDescription": {"text": b.explanation or b.title},
+                "defaultConfiguration": {"level": level},
+                "properties": {
+                    "tags": ["bug", "faultline", "graphrag", b.severity.lower()],
+                    "precision": "medium",
+                    "security-severity": sec_score,
+                },
+            }
+
+        fingerprint = hashlib.sha256(
+            f"{uri}|{b.symbol}|{start_line}|{b.title}".encode("utf-8")
+        ).hexdigest()[:24]
+
+        message_text = f"[{b.severity}] {b.title} ({b.symbol}): {b.explanation}"
+        if b.fix:
+            message_text += f"\n\nSuggested Fix: {b.fix}"
+
+        entry: dict[str, Any] = {
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": message_text},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri},
+                        "region": {
+                            "startLine": start_line,
+                            "endLine": end_line,
+                        },
+                    }
+                }
+            ],
+            "partialFingerprints": {
+                "primaryLocationLineHash": fingerprint,
+            },
+            "properties": {
+                "severity": b.severity,
+                "symbol": b.symbol,
+                "fix": b.fix,
+                "diff_patch": b.diff_patch,
+                "model": result.model,
+            },
+        }
+        sarif_results.append(entry)
+
+    sarif_doc = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "FaultLine",
+                        "version": FAULTLINE_VERSION,
+                        "informationUri": FAULTLINE_INFO_URI,
+                        "rules": list(rules_by_id.values()),
+                    }
+                },
+                "invocations": [
+                    {
+                        "executionSuccessful": len(result.errors) == 0,
+                        "properties": {
+                            "model": result.model,
+                            "scanMode": result.scan_mode,
+                            "filesScanned": result.files_scanned,
+                            "chunksScanned": result.chunks_scanned,
+                            "cacheHits": result.cache_hits,
+                            "durationSec": result.duration_sec,
+                        },
+                    }
+                ],
+                "results": sarif_results,
+            }
+        ],
+    }
+    return json.dumps(sarif_doc, indent=2)
 
 
 def build_markdown_report(result: RepoScanResult) -> str:
     lines = [
-        "# Full Repository Bug Scan Report",
+        "# FaultLine Repository Bug Scan Report",
         "",
         f"- **Model:** `{result.model}`",
+        f"- **Scan Mode:** `{result.scan_mode}`",
         f"- **Files Scanned:** {result.files_scanned} ({result.chunks_scanned} chunks, {result.cache_hits} cached)",
         f"- **Total Findings:** {len(result.findings)}",
         f"- **Scan Duration:** {result.duration_sec}s",
@@ -521,7 +901,9 @@ def build_markdown_report(result: RepoScanResult) -> str:
                 f"- **Symbol:** `{b.symbol}`",
                 f"- **Why it fails:** {b.explanation}",
                 f"- **Suggested Fix:** {b.fix}",
-                "",
             ]
         )
+        if b.diff_patch:
+            lines.extend(["", "```diff", b.diff_patch, "```"])
+        lines.append("")
     return "\n".join(lines)
