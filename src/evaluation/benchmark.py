@@ -553,7 +553,7 @@ if __name__ == "__main__":
     )
 
     store = CodeVectorStore(collection_name=make_collection_name(repo_dir))
-    store.index_parsed_repo(parsed, reset=True)
+    store.index_parsed_repo(parsed, reset=False)
     reranker = CodeReranker()
     retriever = HybridCodeRetriever(store, kg, reranker)
 

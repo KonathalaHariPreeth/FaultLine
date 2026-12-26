@@ -115,7 +115,7 @@ def index_repository(repo_path: Path) -> dict[str, Any]:
     embedder = load_embedder()
     reranker = load_reranker()
     vector_store = CodeVectorStore(collection_name=col_name, embedder=embedder)
-    indexed_count = vector_store.index_parsed_repo(parsed, reset=True)
+    indexed_count = vector_store.index_parsed_repo(parsed, reset=False)
     retriever = HybridCodeRetriever(
         vector_store=vector_store,
         knowledge_graph=kg,
@@ -716,7 +716,7 @@ with tab_bench:
                 collection_name=make_collection_name(sample_dir),
                 embedder=load_embedder(),
             )
-            store_bench.index_parsed_repo(parsed, reset=True)
+            store_bench.index_parsed_repo(parsed, reset=False)
             bench_retriever = HybridCodeRetriever(
                 vector_store=store_bench,
                 knowledge_graph=kg_bench,

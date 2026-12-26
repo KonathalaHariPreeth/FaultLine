@@ -285,7 +285,7 @@ if __name__ == "__main__":
     kg.build_from_parsed_repo(parsed)
 
     store = CodeVectorStore(collection_name=make_collection_name(parsed.repo_path))
-    store.index_parsed_repo(parsed, reset=True)
+    store.index_parsed_repo(parsed, reset=False)
     reranker = CodeReranker()
     retriever = HybridCodeRetriever(store, kg, reranker)
 
