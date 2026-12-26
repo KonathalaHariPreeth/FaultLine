@@ -26,6 +26,8 @@ A **100% free, local-first** multi-language codebase intelligence and bug-locali
 
 ## 🏗️ Project Structure
 
+> Deep dive into the data flow, graph schema, and 4 GB VRAM optimizations in **[🏗️ ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 ```text
 FaultLine/
 ├── app.py                        # Streamlit entry point & 4-tab UI
