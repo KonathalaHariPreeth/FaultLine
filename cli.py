@@ -495,6 +495,16 @@ def cmd_apply_patch(args: argparse.Namespace) -> int:
         return 0 if res.applied else 1
     return 0 if res.verified else 1
 
+def cmd_studio(args: argparse.Namespace) -> int:
+    from src.studio_server import run_studio
+
+    run_studio(
+        repo_path=args.repo,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_browser,
+    )
+    return 0
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -653,6 +663,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit 2 if PR blast-radius risk meets or exceeds this level",
     )
     p_pr.set_defaults(func=cmd_pr_review)
+    # studio
+    p_studio = sub.add_parser(
+        "studio",
+        help="Launch the FaultLine Studio interactive web workspace (powered by local Ollama).",
+    )
+    p_studio.add_argument("repo", nargs="?", default=".", help="Path to repository (default: .)")
+    p_studio.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_studio.add_argument("--port", type=int, default=8420, help="Port number (default: 8420)")
+    p_studio.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    p_studio.set_defaults(func=cmd_studio)
 
     return parser
 

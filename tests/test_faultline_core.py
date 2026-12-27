@@ -508,3 +508,35 @@ def test_cli_apply_patch_verifies_and_reverts(tmp_path: Path) -> None:
     bad_patch.write_text("-    return 0.0 if x == 0 else 1 / x\n+    return 999.0\n", encoding="utf-8")
     assert cli.main(["apply-patch", str(tmp_path), "--file", "math_ops.py", "--patch-file", str(bad_patch)]) == 1
     assert "if x == 0" in (tmp_path / "math_ops.py").read_text(encoding="utf-8")
+
+def test_studio_api_status_files_graph_and_bundle(tmp_path: Path) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    from src.studio_server import create_app
+
+    (tmp_path / "calc.py").write_text(
+        "def divide(a, b):\n    return a / b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runner.py").write_text(
+        "from calc import divide\n\ndef run_all(x):\n    return divide(x, 0)\n",
+        encoding="utf-8",
+    )
+
+    client = fastapi_testclient.TestClient(create_app(tmp_path))
+
+    st = client.get("/api/status")
+    assert st.status_code == 200
+    assert st.json()["nodes"] >= 2
+
+    fl = client.get("/api/files?mode=all")
+    assert fl.status_code == 200
+    paths = [item["file_path"] for item in fl.json()["files"]]
+    assert "calc.py" in paths
+
+    gr = client.get("/api/graph?focus=calc.py")
+    assert gr.status_code == 200
+    assert gr.json()["blast"]["query"] == "calc.py"
+
+    bd = client.post("/api/bundle", json={"mode": "files", "files": ["calc.py"]})
+    assert bd.status_code == 200
+    assert "calc.py" in bd.json()["markdown"]
