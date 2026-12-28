@@ -1,10 +1,10 @@
-~~#!/usr/bin/env python3
+#!/usr/bin/env python3
 """FaultLine Headless CLI — GraphRAG triage, blast-radius, context bundling, PR review, and bug auditing."""
 from __future__ import annotations
 
 import argparse
 import importlib
-import json~
+import json
 import sys
 from collections import defaultdict
 from pathlib import Path
