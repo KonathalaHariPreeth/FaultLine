@@ -367,7 +367,7 @@ def _on_preset_change() -> None:
     p = st.session_state["preset_choice"]
     if p == "Sample Buggy Repo (tests/sample_repo)":
         st.session_state["repo_input_box"] = str(SAMPLE_REPO_DIR)
-    elif p == "This Project (D:\\GraphRAG)":
+    elif p == "This Project (D:\\FaultLine)":
         st.session_state["repo_input_box"] = str(PROJECT_ROOT)
     else:
         st.session_state["repo_input_box"] = ""
@@ -398,7 +398,7 @@ with st.sidebar:
             "Quick Presets",
             options=[
                 "Sample Buggy Repo (tests/sample_repo)",
-                "This Project (D:\\GraphRAG)",
+                "This Project (D:\\FaultLine)",
                 "Custom Local Path / GitHub URL",
             ],
             key="preset_choice",
