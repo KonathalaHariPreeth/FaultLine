@@ -8,6 +8,8 @@
     eventSource: null,
     activeLines: new Set(),
     isGitRepo: true,
+    lastAskGraph: null,
+    needsGraphFit: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -531,12 +533,14 @@
   }
 
   function switchStageTab(tab) {
-    $("tab-graph")?.classList.toggle("active", tab === "graph");
-    $("tab-code")?.classList.toggle("active", tab === "code");
-    $("view-graph")?.classList.toggle("active", tab === "graph");
-    $("view-code")?.classList.toggle("active", tab === "code");
+    ["graph", "code", "ask", "bench"].forEach((t) => {
+      $(`tab-${t}`)?.classList.toggle("active", t === tab);
+      $(`view-${t}`)?.classList.toggle("active", t === tab);
+    });
     if (tab === "graph" && state.nnGraph) {
-      setTimeout(() => state.nnGraph.resize(false), 20);
+      const shouldFit = state.needsGraphFit;
+      state.needsGraphFit = false;
+      setTimeout(() => state.nnGraph.resize(shouldFit), 20);
     }
   }
 
@@ -597,6 +601,210 @@
     }
   }
 
+
+  async function runAskQuery() {
+    const query = ($("ask-input")?.value || "").trim();
+    if (!query) {
+      showToast("Enter a question first.");
+      return;
+    }
+    const btn = $("btn-run-ask");
+    const out = $("ask-output");
+    const mode = $("ask-mode")?.value || "graphrag";
+    const useLlm = $("ask-use-llm") ? $("ask-use-llm").checked : true;
+    const model = $("model-select")?.value || "";
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Retrieving...";
+    }
+    setStatus("running", `Ask GraphRAG (${mode}) ? indexing/retrieving...`);
+    out.innerHTML = `<div class="empty-state">Running ${escapeHtml(mode)} retrieval${useLlm ? ` + Ollama (${escapeHtml(model || "auto")})` : ""}... First query initializes local embedding &amp; reranker models.</div>`;
+
+    try {
+      const data = await fetchJson("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, mode, model, use_llm: useLlm }),
+      });
+
+      if (data.nn_graph) {
+        state.lastAskGraph = data.nn_graph;
+        const graph = ensureNNGraph();
+        if (graph) {
+          graph.loadData(data.nn_graph);
+          state.needsGraphFit = true;
+        }
+        $("btn-show-query-wave")?.classList.remove("hidden");
+        if ($("active-file-pill")) {
+          $("active-file-pill").textContent = `Query Wave: ${query.slice(0, 32)}`;
+        }
+      }
+
+      const ctxCards = (data.contexts || [])
+        .map((c) => {
+          const hopBadge = c.hop === 0 ? "SEED" : `HOP ${c.hop}`;
+          const scoreTxt =
+            c.rerank_score !== null && c.rerank_score !== undefined
+              ? `rerank ${Number(c.rerank_score).toFixed(3)}`
+              : c.vector_score !== null && c.vector_score !== undefined
+                ? `vec ${Number(c.vector_score).toFixed(3)}`
+                : "";
+          return `
+            <div class="ctx-card" data-file="${escapeHtml(c.file_path)}" data-line="${c.start_line}">
+              <div class="ctx-head">
+                <span>#${c.rank} ${escapeHtml(c.name)}</span>
+                <span class="badge badge-${c.hop === 0 ? "Medium" : "Low"}">${hopBadge}</span>
+              </div>
+              <div class="ctx-loc">${escapeHtml(c.file_path)}:L${c.start_line}-${c.end_line}</div>
+              <div class="ctx-meta">${escapeHtml(c.node_type)} ? ${escapeHtml(c.via_relation)} ${scoreTxt ? "? " + escapeHtml(scoreTxt) : ""}</div>
+            </div>
+          `;
+        })
+        .join("");
+
+      const answerBlock = data.answer
+        ? `
+          <div class="ask-answer-card">
+            <div class="ask-answer-meta">
+              <span><strong>${escapeHtml(data.model || "Ollama")}</strong> ? ${escapeHtml(data.mode.toUpperCase())}</span>
+              <span>${data.latency_sec || 0}s ? ${(data.contexts || []).length} contexts</span>
+            </div>
+            <div class="ask-answer-body">${escapeHtml(data.answer)}</div>
+            ${
+              data.thinking
+                ? `<details class="ask-thinking"><summary>Model reasoning trace</summary><pre>${escapeHtml(data.thinking)}</pre></details>`
+                : ""
+            }
+          </div>
+        `
+        : data.llm_error
+          ? `<div class="error-card">${escapeHtml(data.llm_error)}</div>`
+          : "";
+
+      out.innerHTML = `
+        ${answerBlock}
+        <div class="pane-title">TOP-${(data.contexts || []).length} RETRIEVED CODE CONTEXTS (CLICK TO OPEN SOURCE)</div>
+        <div class="ctx-grid">${ctxCards || '<div class="empty-state">No code contexts matched.</div>'}</div>
+      `;
+
+      out.querySelectorAll(".ctx-card").forEach((card) => {
+        card.addEventListener("click", async () => {
+          const fp = card.dataset.file;
+          const ln = Number(card.dataset.line) || 1;
+          if (!fp) return;
+          switchStageTab("code");
+          await selectFile(fp, new Set([ln]));
+          const row = $("code-viewer")?.querySelector(`[data-line="${ln}"]`);
+          if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+      });
+
+      setStatus("done", `Ask complete ? ${(data.contexts || []).length} contexts ? Query Wave ready`);
+      showToast("Query Wave loaded in Neural Graph tab.");
+    } catch (err) {
+      setStatus("error", err.message);
+      out.innerHTML = `<div class="error-card">${escapeHtml(err.message)}</div>`;
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Ask GraphRAG";
+      }
+    }
+  }
+
+  async function runBenchmark() {
+    const btn = $("btn-run-bench");
+    const out = $("bench-output");
+    const topN = Number($("bench-topn")?.value || 5);
+    const hops = Number($("bench-hops")?.value || 2);
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Running...";
+    }
+    setStatus("running", "Running Vector RAG vs. GraphRAG benchmark...");
+    out.innerHTML = `<div class="empty-state">Indexing synthetic benchmark repository and evaluating all multi-hop bug cases...</div>`;
+
+    try {
+      const s = await fetchJson("/api/benchmark", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ top_n: topN, hops }),
+      });
+
+      const pct = (v) => `${Math.round(Number(v || 0) * 100)}%`;
+      const deltaPct = (g, v) => {
+        const d = Math.round((Number(g || 0) - Number(v || 0)) * 100);
+        return `${d >= 0 ? "+" : ""}${d}% vs Vector (${pct(v)})`;
+      };
+
+      const rows = (s.cases || [])
+        .map(
+          (c) => `
+          <tr>
+            <td>${escapeHtml(c.case_id)}</td>
+            <td>${escapeHtml(c.title)}</td>
+            <td class="${c.vector_root_hit ? "hit-yes" : "hit-no"}">${c.vector_root_hit ? `HIT (#${c.vector_root_rank})` : "MISS"}</td>
+            <td class="${c.graphrag_root_hit ? "hit-yes" : "hit-no"}">${c.graphrag_root_hit ? `HIT (#${c.graphrag_root_rank})` : "MISS"}</td>
+            <td>${pct(c.vector_recall)}</td>
+            <td><strong>${pct(c.graphrag_recall)}</strong></td>
+            <td>${Math.round(c.graphrag_latency_ms || 0)} ms</td>
+          </tr>
+        `
+        )
+        .join("");
+
+      out.innerHTML = `
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">GraphRAG Root Hit</div>
+            <div class="kpi-val">${pct(s.graphrag_root_hit_rate)}</div>
+            <div class="kpi-delta">${deltaPct(s.graphrag_root_hit_rate, s.vector_root_hit_rate)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Avg Recall@${s.top_n}</div>
+            <div class="kpi-val">${pct(s.graphrag_avg_recall)}</div>
+            <div class="kpi-delta">${deltaPct(s.graphrag_avg_recall, s.vector_avg_recall)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">GraphRAG MRR</div>
+            <div class="kpi-val">${Number(s.graphrag_avg_mrr || 0).toFixed(3)}</div>
+            <div class="kpi-delta">Vector MRR: ${Number(s.vector_avg_mrr || 0).toFixed(3)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Avg Latency</div>
+            <div class="kpi-val">${Math.round(s.graphrag_avg_latency_ms || 0)} ms</div>
+            <div class="kpi-delta neg">Vector: ${Math.round(s.vector_avg_latency_ms || 0)} ms</div>
+          </div>
+        </div>
+        <table class="bench-table">
+          <thead>
+            <tr>
+              <th>Case</th>
+              <th>Multi-Hop Bug Scenario</th>
+              <th>Vector Root</th>
+              <th>GraphRAG Root</th>
+              <th>Vec Recall</th>
+              <th>Graph Recall</th>
+              <th>Latency</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+      setStatus("done", `Benchmark complete ? ${s.num_cases} cases ? GraphRAG Root Hit ${pct(s.graphrag_root_hit_rate)}`);
+    } catch (err) {
+      setStatus("error", err.message);
+      out.innerHTML = `<div class="error-card">${escapeHtml(err.message)}</div>`;
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Run Benchmark";
+      }
+    }
+  }
+
   function bindEvents() {
     $("mode-tabs")?.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -610,6 +818,29 @@
     on("file-filter", "input", renderFileList);
     on("tab-graph", "click", () => switchStageTab("graph"));
     on("tab-code", "click", () => switchStageTab("code"));
+    on("tab-ask", "click", () => switchStageTab("ask"));
+    on("tab-bench", "click", () => switchStageTab("bench"));
+    on("btn-run-ask", "click", runAskQuery);
+    on("btn-run-bench", "click", runBenchmark);
+    on("btn-show-query-wave", "click", () => {
+      if (state.lastAskGraph && state.nnGraph) {
+        state.nnGraph.loadData(state.lastAskGraph);
+        state.needsGraphFit = true;
+      }
+      switchStageTab("graph");
+    });
+    on("ask-input", "keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        runAskQuery();
+      }
+    });
+    document.querySelectorAll(".chip-btn").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        if ($("ask-input")) $("ask-input").value = chip.dataset.q || "";
+        runAskQuery();
+      });
+    });
 
     on("btn-reset-graph", "click", () => {
       state.activeFile = null;
@@ -637,6 +868,13 @@
     on("btn-export-md", "click", exportMarkdown);
     on("btn-export-sarif", "click", exportSarif);
     on("btn-copy-dossier", "click", copyDossier);
+    on("btn-quit-studio", "click", async () => {
+      if (state.eventSource) state.eventSource.close();
+      try {
+        await fetchJson("/api/shutdown", { method: "POST" });
+      } catch (_) {}
+      document.body.innerHTML = `<div style="padding:32px;font-family:monospace;color:#e6edf3;">FaultLine Studio stopped and Ollama memory released. You can close this tab.</div>`;
+    });
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "/" && document.activeElement.tagName !== "INPUT") {

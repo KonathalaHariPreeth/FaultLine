@@ -95,7 +95,10 @@ class PRReviewReport:
 
 
 def _norm_path(path_str: str) -> str:
-    return path_str.replace("\\", "/").lstrip("./").strip()
+    cleaned = path_str.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
 
 
 def collect_pr_changed_files(

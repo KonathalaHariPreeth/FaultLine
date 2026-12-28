@@ -730,6 +730,11 @@
 
     _render(now) {
       if (this._destroyed) return;
+      if (document.hidden || this.stage.offsetParent === null) {
+        this.lastTs = now;
+        this.rafId = requestAnimationFrame((ts) => this._render(ts));
+        return;
+      }
       const dt = Math.min(0.05, (now - this.lastTs) / 1000);
       this.lastTs = now;
 

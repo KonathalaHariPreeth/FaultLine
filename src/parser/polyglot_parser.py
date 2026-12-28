@@ -545,6 +545,34 @@ def _build_compatible_instance(cls: Any, values: dict[str, Any]) -> Any:
     return cls(**kwargs)
 
 
+@dataclasses.dataclass
+class _PolyglotEdge:
+    source: str = ""
+    target: str = ""
+    relation: str = "CALLS"
+    edge_type: str = ""
+    src: str = ""
+    dst: str = ""
+    from_id: str = ""
+    to_id: str = ""
+    source_id: str = ""
+    target_id: str = ""
+    relation_type: str = ""
+
+    def __post_init__(self) -> None:
+        self.source = self.source or self.source_id or self.src or self.from_id
+        self.target = self.target or self.target_id or self.dst or self.to_id
+        self.relation = self.relation or self.relation_type or self.edge_type or "CALLS"
+        self.source_id = self.source_id or self.source
+        self.target_id = self.target_id or self.target
+        self.src = self.src or self.source
+        self.dst = self.dst or self.target
+        self.from_id = self.from_id or self.source
+        self.to_id = self.to_id or self.target
+        self.edge_type = self.edge_type or self.relation
+        self.relation_type = self.relation_type or self.relation
+
+
 def _find_ast_classes(ast_module: Any) -> tuple[Any, Any, Any]:
     repo_cls = getattr(ast_module, "ParsedRepository", None)
     node_cls = getattr(ast_module, "CodeNode", None)
@@ -552,6 +580,7 @@ def _find_ast_classes(ast_module: Any) -> tuple[Any, Any, Any]:
         getattr(ast_module, "CodeEdge", None)
         or getattr(ast_module, "CodeRelation", None)
         or getattr(ast_module, "GraphEdge", None)
+        or _PolyglotEdge
     )
     return repo_cls, node_cls, edge_cls
 
@@ -847,10 +876,285 @@ def parse_repository_universal(
             added_edges.append(_make_edge(edge_cls, src, dst, rel))
 
     setattr(parsed_repo, nodes_attr, existing_nodes + added_nodes)
-    setattr(parsed_repo, edges_attr, existing_edges + added_edges)
+    try:
+        setattr(parsed_repo, edges_attr, existing_edges + added_edges)
+    except Exception:
+        object.__setattr__(parsed_repo, edges_attr, existing_edges + added_edges)
 
     for count_field in ("file_count", "files_parsed", "total_files"):
         if hasattr(parsed_repo, count_field) and isinstance(getattr(parsed_repo, count_field), int):
             setattr(parsed_repo, count_field, getattr(parsed_repo, count_field) + len(non_py_files))
 
     return parsed_repo
+
+_JS_TS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_RESOLVE_EXTS = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".scss", ".json")
+_INDEX_SUFFIXES = ("/index.ts", "/index.tsx", "/index.js", "/index.jsx")
+
+_JS_IMPORT_FROM_RE = re.compile(
+    r"""(?<![\w$])(?:import|export)\s+(?:type\s+)?([^;]*?)\s+from\s+['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+_JS_BARE_IMPORT_RE = re.compile(
+    r"""(?:^|[;\r\n])\s*import\s+['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+_JS_DYNAMIC_OR_REQ_RE = re.compile(
+    r"""(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+)
+
+
+def _to_rel_posix(raw_path: str, repo_root: Path) -> str:
+    if not raw_path:
+        return ""
+    p_str = raw_path.replace("\\", "/").strip()
+    root_str = repo_root.as_posix().rstrip("/")
+    if p_str.lower().startswith(root_str.lower() + "/"):
+        p_str = p_str[len(root_str) + 1 :]
+    while p_str.startswith("./"):
+        p_str = p_str[2:]
+    return p_str.lstrip("/")
+
+
+def _load_ts_aliases(repo_root: Path) -> list[tuple[str, str, str]]:
+    """Return list of (scope_prefix, alias_prefix, target_prefix) from tsconfig/jsconfig files."""
+    import json as _json
+
+    aliases: list[tuple[str, str, str]] = []
+    config_names = ("tsconfig.json", "tsconfig.app.json", "jsconfig.json")
+    candidates: list[Path] = []
+    for name in config_names:
+        p = repo_root / name
+        if p.is_file():
+            candidates.append(p)
+    for child in sorted(repo_root.iterdir()):
+        if child.is_dir() and child.name not in SKIP_DIRS and not child.name.startswith("."):
+            for name in config_names:
+                p = child / name
+                if p.is_file():
+                    candidates.append(p)
+
+    for cfg in candidates:
+        try:
+            raw = cfg.read_text(encoding="utf-8", errors="ignore")
+            raw = re.sub(r"/\*[\s\S]*?\*/", "", raw)
+            raw = re.sub(r"(?<!:)//[^\r\n]*", "", raw)
+            raw = re.sub(r",\s*([}\]])", r"\1", raw)
+            data = _json.loads(raw)
+        except Exception:
+            continue
+        comp = data.get("compilerOptions") or {}
+        if not isinstance(comp, dict):
+            continue
+        scope = _to_rel_posix(str(cfg.parent), repo_root)
+        base_url = str(comp.get("baseUrl") or "").replace("\\", "/").strip("./")
+        base_prefix = f"{scope}/{base_url}".strip("/") if scope else base_url
+
+        paths = comp.get("paths") or {}
+        if isinstance(paths, dict):
+            for pat, targets in paths.items():
+                if not isinstance(targets, list) or not targets:
+                    continue
+                alias_pfx = str(pat).replace("*", "")
+                for t in targets:
+                    t_clean = str(t).replace("*", "").replace("\\", "/").strip("./")
+                    full_target = f"{base_prefix}/{t_clean}".strip("/") if base_prefix else t_clean
+                    aliases.append((scope, alias_pfx, full_target))
+        if base_prefix:
+            aliases.append((scope, "", base_prefix))
+    return aliases
+
+
+def _extract_imported_names(clause: str) -> list[str]:
+    names: list[str] = []
+    cleaned = re.sub(r"\btype\b", "", clause or "").strip()
+    if not cleaned:
+        return names
+    brace = re.search(r"\{([^}]*)\}", cleaned)
+    if brace:
+        for part in brace.group(1).split(","):
+            tok = part.strip().split(" as ")[0].strip()
+            if tok and re.match(r"^[A-Za-z_$][\w$]*$", tok):
+                names.append(tok)
+        cleaned = (cleaned[: brace.start()] + " " + cleaned[brace.end() :]).strip()
+    if cleaned and not cleaned.startswith("*"):
+        default_tok = cleaned.split(",")[0].strip()
+        if default_tok and re.match(r"^[A-Za-z_$][\w$]*$", default_tok):
+            names.append(default_tok)
+    return names
+
+
+def _resolve_ts_specifier(
+    src_rel: str,
+    specifier: str,
+    file_node_by_path: dict[str, str],
+    file_node_lower: dict[str, tuple[str, str]],
+    ts_aliases: list[tuple[str, str, str]],
+) -> tuple[str | None, str | None]:
+    import posixpath
+
+    spec = specifier.strip().split("?", 1)[0].split("#", 1)[0]
+    if not spec:
+        return None, None
+
+    candidates: list[str] = []
+    src_parent = src_rel.rsplit("/", 1)[0] if "/" in src_rel else ""
+
+    if spec.startswith(("./", "../")):
+        joined = posixpath.normpath(f"{src_parent}/{spec}" if src_parent else spec)
+        candidates.append(joined.lstrip("/"))
+    elif spec.startswith(("@/", "~/")):
+        rest = spec[2:].lstrip("/")
+        if "/src/" in f"/{src_rel}":
+            prefix = src_rel.split("/src/", 1)[0]
+            if prefix and prefix != src_rel:
+                candidates.append(f"{prefix}/src/{rest}")
+        candidates.append(f"src/{rest}")
+        candidates.append(rest)
+    elif spec.startswith("/"):
+        candidates.append(spec.lstrip("/"))
+
+    # Match tsconfig/jsconfig aliases & baseUrl
+    for scope, alias_pfx, target_pfx in ts_aliases:
+        if scope and not (src_rel == scope or src_rel.startswith(scope + "/")):
+            continue
+        if alias_pfx and spec.startswith(alias_pfx):
+            rest = spec[len(alias_pfx) :].lstrip("/")
+            candidates.append(f"{target_pfx}/{rest}".strip("/"))
+        elif not alias_pfx and not spec.startswith((".", "/")):
+            candidates.append(f"{target_pfx}/{spec}".strip("/"))
+
+    # Bare repo-root relative fallback (e.g. "src/components/...")
+    if not spec.startswith((".", "/")):
+        candidates.append(spec.lstrip("/"))
+
+    seen_base: set[str] = set()
+    for base in candidates:
+        base_clean = base.rstrip("/")
+        if not base_clean or base_clean in seen_base:
+            continue
+        seen_base.add(base_clean)
+        for ext in _RESOLVE_EXTS:
+            probe = f"{base_clean}{ext}"
+            if probe in file_node_by_path:
+                return probe, file_node_by_path[probe]
+            hit = file_node_lower.get(probe.lower())
+            if hit:
+                return hit
+        for idx in _INDEX_SUFFIXES:
+            probe = f"{base_clean}{idx}"
+            if probe in file_node_by_path:
+                return probe, file_node_by_path[probe]
+            hit = file_node_lower.get(probe.lower())
+            if hit:
+                return hit
+    return None, None
+
+
+def _augment_js_ts_edges(parsed_repo: Any, repo_path: str | Path | None) -> Any:
+    if parsed_repo is None or repo_path is None:
+        return parsed_repo
+    nodes = list(getattr(parsed_repo, "nodes", None) or [])
+    if not nodes:
+        return parsed_repo
+
+    repo_root = Path(repo_path).resolve()
+    file_node_by_path: dict[str, str] = {}
+    symbols_by_file: dict[str, dict[str, str]] = {}
+
+    for n in nodes:
+        nid = str(getattr(n, "node_id", getattr(n, "id", "")) or "")
+        fpath = _to_rel_posix(str(getattr(n, "file_path", "") or ""), repo_root)
+        ntype = str(getattr(n, "node_type", "") or "").lower()
+        nname = str(getattr(n, "name", "") or "")
+        if not nid or not fpath:
+            continue
+        if ntype in ("file", "module") or fpath not in file_node_by_path:
+            file_node_by_path[fpath] = nid
+        if ntype not in ("file", "module") and nname:
+            symbols_by_file.setdefault(fpath, {}).setdefault(nname, nid)
+
+    file_node_lower = {k.lower(): (k, v) for k, v in file_node_by_path.items()}
+    ts_aliases = _load_ts_aliases(repo_root)
+
+    existing_edges = list(getattr(parsed_repo, "edges", None) or [])
+    seen: set[tuple[str, str, str]] = set()
+    for e in existing_edges:
+        if isinstance(e, tuple) and len(e) >= 2:
+            seen.add((str(e[0]), str(e[1]), str(e[2] if len(e) >= 3 else "CALLS").upper()))
+        elif isinstance(e, dict):
+            seen.add((
+                str(e.get("source") or e.get("src") or ""),
+                str(e.get("target") or e.get("dst") or ""),
+                str(e.get("relation") or e.get("edge_type") or "CALLS").upper(),
+            ))
+        else:
+            seen.add((
+                str(getattr(e, "source", "") or getattr(e, "src", "")),
+                str(getattr(e, "target", "") or getattr(e, "dst", "")),
+                str(getattr(e, "relation", "") or getattr(e, "edge_type", "") or "CALLS").upper(),
+            ))
+
+    def _add_edge(src_id: str, dst_id: str, rel: str) -> None:
+        key = (src_id, dst_id, rel)
+        if not src_id or not dst_id or src_id == dst_id or key in seen:
+            return
+        seen.add(key)
+        existing_edges.append(_PolyglotEdge(source=src_id, target=dst_id, relation=rel))
+
+    for rel_path, src_file_id in list(file_node_by_path.items()):
+        if not rel_path.lower().endswith(_JS_TS_EXTS):
+            continue
+        full_path = repo_root / rel_path
+        if not full_path.is_file():
+            continue
+        try:
+            text = full_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        for m in _JS_IMPORT_FROM_RE.finditer(text):
+            clause, spec = m.group(1), m.group(2)
+            if "\nimport " in clause or "\nexport " in clause:
+                clause = clause.rsplit("\n", 1)[-1]
+            dst_path, dst_file_id = _resolve_ts_specifier(
+                rel_path, spec, file_node_by_path, file_node_lower, ts_aliases
+            )
+            if not dst_file_id or not dst_path:
+                continue
+            _add_edge(src_file_id, dst_file_id, "IMPORTS")
+            target_syms = symbols_by_file.get(dst_path, {})
+            for sym_name in _extract_imported_names(clause):
+                sym_id = target_syms.get(sym_name)
+                if sym_id:
+                    _add_edge(src_file_id, sym_id, "CALLS")
+
+        for rx in (_JS_BARE_IMPORT_RE, _JS_DYNAMIC_OR_REQ_RE):
+            for m in rx.finditer(text):
+                _, dst_file_id = _resolve_ts_specifier(
+                    rel_path, m.group(1), file_node_by_path, file_node_lower, ts_aliases
+                )
+                if dst_file_id:
+                    _add_edge(src_file_id, dst_file_id, "IMPORTS")
+
+    try:
+        setattr(parsed_repo, "edges", existing_edges)
+    except Exception:
+        object.__setattr__(parsed_repo, "edges", existing_edges)
+    return parsed_repo
+
+
+_base_parse_repository_universal = parse_repository_universal
+
+
+def parse_repository_universal(
+    repo_path: str | Path,
+    py_parser_fn: Any,
+    ast_module: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    parsed = _base_parse_repository_universal(
+        repo_path, py_parser_fn, ast_module, *args, **kwargs
+    )
+    return _augment_js_ts_edges(parsed, repo_path)

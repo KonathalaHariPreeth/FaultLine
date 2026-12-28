@@ -540,3 +540,120 @@ def test_studio_api_status_files_graph_and_bundle(tmp_path: Path) -> None:
     bd = client.post("/api/bundle", json={"mode": "files", "files": ["calc.py"]})
     assert bd.status_code == 200
     assert "calc.py" in bd.json()["markdown"]
+
+def test_studio_api_nn_graph_ask_and_benchmark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    import src.studio_server as studio_mod
+    from src.evaluation.benchmark import BenchmarkSummary, CaseMetrics
+    from src.retrieval.hybrid_retriever import RetrievalResult
+
+    (tmp_path / "calc.py").write_text(
+        "def divide(a, b):\n    return a / b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runner.py").write_text(
+        "from calc import divide\n\ndef run_all(x):\n    return divide(x, 0)\n",
+        encoding="utf-8",
+    )
+
+    app = studio_mod.create_app(tmp_path)
+    client = fastapi_testclient.TestClient(app)
+
+    # 1. /api/nn-graph (full + focused blast radius)
+    nn_full = client.get("/api/nn-graph")
+    assert nn_full.status_code == 200
+    full_data = nn_full.json()
+    assert full_data["mode"] == "repo"
+    assert len(full_data["nodes"]) >= 2
+
+    nn_focus = client.get("/api/nn-graph?focus=calc.py")
+    assert nn_focus.status_code == 200
+    focus_data = nn_focus.json()
+    assert focus_data["blast_mode"] is True
+    assert focus_data["initial_blast_id"] is not None
+
+    # 2. /api/ask (mocked retriever, verifies Query-Mode 4-layer neural graph payload)
+    seed_id = full_data["nodes"][0]["id"]
+
+    class _DummyRetriever:
+        def __init__(self, graph):
+            self.knowledge_graph = type("KG", (), {"graph": graph})()
+
+        def retrieve(self, query: str, **kwargs):
+            return RetrievalResult(
+                query=query,
+                mode="graphrag",
+                seed_ids=[seed_id],
+                expanded_ids=[],
+                contexts=[
+                    {
+                        "node_id": seed_id,
+                        "name": "divide",
+                        "node_type": "function",
+                        "file_path": "calc.py",
+                        "start_line": 1,
+                        "end_line": 2,
+                        "hop": 0,
+                        "via_relation": "SEED",
+                        "vector_score": 0.91,
+                        "rerank_score": 0.96,
+                    }
+                ],
+                stats={"seed_count": 1},
+            )
+
+    from cli import load_repo_state
+    from src.llm.repo_scanner import extract_nx_graph
+
+    g = extract_nx_graph(load_repo_state(tmp_path))
+    monkeypatch.setattr(studio_mod.StudioState, "get_retriever", lambda self: _DummyRetriever(g))
+
+    ask_resp = client.post("/api/ask", json={"query": "How does divide fail?", "use_llm": False})
+    assert ask_resp.status_code == 200
+    ask_json = ask_resp.json()
+    assert ask_json["nn_graph"]["mode"] == "query"
+    node_ids = {n["id"] for n in ask_json["nn_graph"]["nodes"]}
+    assert "__QUERY__" in node_ids
+    assert "__OUTPUT__" in node_ids
+    assert len(ask_json["contexts"]) == 1
+
+    # 3. /api/benchmark (mocked benchmark runner)
+    dummy_summary = BenchmarkSummary(
+        repo_path=str(tmp_path),
+        top_n=5,
+        hops=2,
+        num_cases=1,
+        vector_avg_recall=0.5,
+        graphrag_avg_recall=1.0,
+        vector_root_hit_rate=0.0,
+        graphrag_root_hit_rate=1.0,
+        vector_avg_mrr=0.0,
+        graphrag_avg_mrr=1.0,
+        vector_avg_latency_ms=10.0,
+        graphrag_avg_latency_ms=25.0,
+        cases=[
+            CaseMetrics(
+                case_id="C1",
+                title="Division by zero propagation",
+                root_cause_id=seed_id,
+                vector_recall=0.5,
+                graphrag_recall=1.0,
+                vector_root_hit=False,
+                graphrag_root_hit=True,
+                vector_root_rank=None,
+                graphrag_root_rank=1,
+                vector_mrr=0.0,
+                graphrag_mrr=1.0,
+                vector_latency_ms=10.0,
+                graphrag_latency_ms=25.0,
+            )
+        ],
+    )
+    import src.evaluation.benchmark as bench_mod
+
+    monkeypatch.setattr(studio_mod.StudioState, "get_benchmark_retriever", lambda self: _DummyRetriever(g))
+    monkeypatch.setattr(bench_mod, "run_benchmark", lambda **kwargs: dummy_summary)
+
+    bench_resp = client.post("/api/benchmark", json={"top_n": 5, "hops": 2})
+    assert bench_resp.status_code == 200
+    assert bench_resp.json()["graphrag_root_hit_rate"] == 1.0

@@ -21,7 +21,7 @@ GRAPHS_DIR.mkdir(parents=True, exist_ok=True)
 # Embeddings & Re-ranker run on CPU to leave all 6GB VRAM for Ollama
 EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 RERANKER_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-EMBEDDING_DEVICE = "auto"
+EMBEDDING_DEVICE = "cpu"
 RERANKER_DEVICE = "cpu"
 
 # Local Ollama Coding LLM (switch to "qwen3.5:4b" for faster generation)

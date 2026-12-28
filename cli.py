@@ -44,6 +44,7 @@ if hasattr(sys.stderr, "reconfigure"):
 def _try_existing_graph_builder(parsed: ParsedRepository) -> nx.DiGraph | None:
     """Use the project's native Knowledge Graph builder when available."""
     candidates = [
+        ("src.graph.knowledge_graph", ("CodeKnowledgeGraph",)),
         ("src.retrieval.knowledge_graph", ("CodeKnowledgeGraph", "KnowledgeGraph", "build_knowledge_graph", "build_graph")),
         ("src.retrieval.graph_builder", ("CodeKnowledgeGraph", "KnowledgeGraph", "build_knowledge_graph", "build_graph")),
         ("src.retrieval.code_graph", ("CodeGraph", "CodeKnowledgeGraph", "build_code_graph", "build_graph")),

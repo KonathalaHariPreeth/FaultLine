@@ -108,7 +108,12 @@ def _get_file_git_diff(repo_root: Path, file_path: str, base_ref: str, max_chars
 
 
 def _read_numbered_source(repo_root: Path, file_path: str, max_chars: int) -> str:
-    target = repo_root / file_path
+    root_resolved = repo_root.resolve()
+    target = (root_resolved / file_path).resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError:
+        return ""
     if not target.is_file():
         return ""
     try:
