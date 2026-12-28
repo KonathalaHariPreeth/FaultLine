@@ -6,9 +6,7 @@
 
 **100% local multi-language GraphRAG & bug-localization engine** combining AST/Tree-sitter parsing, NetworkX knowledge graphs, ChromaDB vector search, and Ollama with an interactive **Blast-Radius Studio**, headless **CLI**, and **MCP Server**.
 
-<!-- Uncomment after saving a Studio screenshot to docs/assets/studio-preview.png
 ![FaultLine Studio](docs/assets/studio-preview.png)
--->
 
 ## Architecture
 
