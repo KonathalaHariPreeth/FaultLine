@@ -36,3 +36,8 @@ uploaded_repos/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Generated graphs, scan reports & local workspaces
+data/graphs/
+*.sarif
+*.code-workspace
