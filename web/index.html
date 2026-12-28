@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FaultLine Studio — GraphRAG Code Instrument</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%23ff453a'/></svg>" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <script src="/static/nn_canvas.js?v=10" defer></script>
+  <script src="/static/app.js?v=10" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span class="brand-name">FAULTLINE</span>
+      <span class="brand-tag">STUDIO</span>
+    </div>
+
+    <div class="repo-bar">
+      <select id="repo-preset" class="repo-preset" title="Switch recent or local repository">
+        <option value="">Repos...</option>
+      </select>
+      <input id="repo-input" type="text" spellcheck="false" placeholder="Local path or GitHub URL..." />
+      <button id="btn-browse-repo" class="btn btn-ghost" title="Browse local folder">Browse</button>
+      <button id="btn-load-repo" class="btn btn-primary" title="Index repository">Index</button>
+    </div>
+
+    <div class="telemetry-strip">
+      <span class="metric" title="AST & Graph Nodes"><span class="metric-k">N</span><span id="stat-nodes" class="metric-v">—</span></span>
+      <span class="metric" title="Call & Import Edges"><span class="metric-k">E</span><span id="stat-edges" class="metric-v">—</span></span>
+      <span class="metric" title="Git Modified Files"><span class="metric-k">Δ</span><span id="stat-diff" class="metric-v">—</span></span>
+      <select id="model-select" class="model-select" title="Local Ollama model"></select>
+      <button id="btn-copy-dossier" class="btn btn-ghost" title="Copy GraphRAG dossier for any external AI platform">
+        Dossier
+      </button>
+      <button id="btn-quit-studio" class="btn btn-stop" title="Stop FaultLine server and free RAM/VRAM">Quit</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Rail: Risk & Diff Navigator -->
+    <aside class="pane rail-left">
+      <div class="pane-header">
+        <div class="segmented" id="mode-tabs">
+          <button class="seg-btn active" data-mode="smart">Top Risk</button>
+          <button class="seg-btn" data-mode="diff">Git Diff</button>
+          <button class="seg-btn" data-mode="all">All</button>
+        </div>
+      </div>
+
+      <div class="filter-wrap">
+        <input id="file-filter" type="text" placeholder="Filter files... (/)" spellcheck="false" />
+      </div>
+
+      <div id="file-list" class="file-list"></div>
+    </aside>
+
+    <!-- Center Stage: Exact nn_graph.py Neural Canvas & Source Inspector -->
+    <section class="pane stage-center">
+      <div class="pane-header stage-header">
+        <div class="stage-tabs">
+          <button id="tab-graph" class="tab-btn active">Neural Graph</button>
+          <button id="tab-code" class="tab-btn">Source</button>
+          <button id="tab-ask" class="tab-btn">Ask GraphRAG</button>
+          <button id="tab-bench" class="tab-btn">Benchmark</button>
+        </div>
+        <div class="stage-actions">
+          <span id="active-file-pill" class="file-pill">Full repository graph</span>
+          <button id="btn-reset-graph" class="btn btn-xs btn-ghost">Full Repo</button>
+        </div>
+      </div>
+
+      <div id="view-graph" class="stage-body active">
+        <div id="nn-mount" class="nn-mount"></div>
+      </div>
+
+      <div id="view-code" class="stage-body">
+        <div id="code-viewer" class="code-viewer">
+          <div class="empty-state">Select a file from the left rail (or double-click any graph node) to inspect source code.</div>
+        </div>
+      </div>
+      <div id="view-ask" class="stage-body">
+        <div class="ask-wrap">
+          <div class="ask-form">
+            <textarea id="ask-input" rows="2" placeholder="Ask a codebase or bug-localization question... (Ctrl+Enter to run)" spellcheck="false"></textarea>
+            <div class="ask-toolbar">
+              <select id="ask-mode" class="mini-select" title="Retrieval mode">
+                <option value="graphrag" selected>Hybrid GraphRAG</option>
+                <option value="vector">Vector Only</option>
+              </select>
+              <label class="toggle-chip" title="Generate grounded explanation with local Ollama">
+                <input type="checkbox" id="ask-use-llm" checked />
+                <span>Ollama Answer</span>
+              </label>
+              <button id="btn-show-query-wave" class="btn btn-xs btn-ghost hidden" title="View Query -> Seeds -> Hops -> Top-N wave in Neural Graph">
+                View Query Wave
+              </button>
+              <button id="btn-run-ask" class="btn btn-xs btn-primary">Ask GraphRAG</button>
+            </div>
+            <div class="ask-chips">
+              <button class="chip-btn" data-q="Trace how blast radius is computed and which files call it.">Blast radius flow</button>
+              <button class="chip-btn" data-q="Where are Git diffs detected and filtered before scanning?">Git diff pipeline</button>
+              <button class="chip-btn" data-q="How does auto_patcher verify and revert failed patches?">Patch verification</button>
+            </div>
+          </div>
+          <div id="ask-output" class="ask-output">
+            <div class="empty-state">
+              Run a question to trigger <strong>HybridCodeRetriever</strong> (ChromaDB + NetworkX 2-hop expansion + Cross-Encoder reranker), stream a grounded Ollama answer, and load the 4-layer <strong>Query Wave</strong> into Neural Graph.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-bench" class="stage-body">
+        <div class="bench-wrap">
+          <div class="bench-toolbar">
+            <span class="bench-title">Vector RAG vs. Hybrid GraphRAG Benchmark (Synthetic Multi-Hop Bug Suite)</span>
+            <div class="bench-controls">
+              <label class="toggle-chip">Top-N
+                <select id="bench-topn" class="mini-select">
+                  <option value="3">3</option>
+                  <option value="5" selected>5</option>
+                  <option value="8">8</option>
+                </select>
+              </label>
+              <label class="toggle-chip">Hops
+                <select id="bench-hops" class="mini-select">
+                  <option value="1">1</option>
+                  <option value="2" selected>2</option>
+                  <option value="3">3</option>
+                </select>
+              </label>
+              <button id="btn-run-bench" class="btn btn-xs btn-primary">Run Benchmark</button>
+            </div>
+          </div>
+          <div id="bench-output" class="bench-output">
+            <div class="empty-state">
+              Click <strong>Run Benchmark</strong> to compare Standard Vector RAG against Hybrid GraphRAG on multi-hop bug localization cases (first run loads local embedding &amp; reranker models).
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Inspector: Live Ollama Audit & Verified Patcher -->
+    <aside class="pane rail-right">
+      <div class="pane-header audit-header">
+        <span class="pane-title">AUDITOR</span>
+        <div class="audit-controls">
+          <button id="btn-scan-file" class="btn btn-primary btn-xs">File</button>
+          <button id="btn-scan-diff" class="btn btn-ghost btn-xs">Diff</button>
+          <button id="btn-scan-smart" class="btn btn-ghost btn-xs" title="Scan top 5 highest-risk files">Top 5</button>
+        </div>
+      </div>
+
+      <div class="audit-subbar">
+        <label class="toggle-chip" title="Use SHA-256 chunk cache">
+          <input type="checkbox" id="chk-cache" checked />
+          <span>Cache</span>
+        </label>
+        <label class="toggle-chip" title="Inject cross-file GraphRAG caller/callee context">
+          <input type="checkbox" id="chk-graph" checked />
+          <span>Graph</span>
+        </label>
+        <div class="export-group">
+          <button id="btn-export-md" class="btn btn-xs btn-ghost" title="Download Markdown report">MD</button>
+          <button id="btn-export-sarif" class="btn btn-xs btn-ghost" title="Download SARIF 2.1.0 report">SARIF</button>
+        </div>
+      </div>
+
+      <div id="scan-status" class="scan-status">
+        <span class="status-dot idle" id="status-dot"></span>
+        <span id="status-text" class="status-text">Idle — local Ollama ready</span>
+      </div>
+      <div class="progress-track hidden" id="progress-track">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+
+      <div id="findings-list" class="findings-list">
+        <div class="empty-state">
+          Click a file to trace its <strong>Blast Radius</strong> in the neural graph, double-click any node to inspect code, or run <strong>File / Diff / Top 5</strong>.
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>

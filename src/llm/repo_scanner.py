@@ -13,6 +13,7 @@ from typing import Any, Callable
 import networkx as nx
 import ollama
 
+FENCE = "`" * 3
 SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
 
 SARIF_LEVEL_MAP = {
@@ -29,9 +30,10 @@ SARIF_SECURITY_SCORE_MAP = {
     "Low": "2.5",
 }
 
-FAULTLINE_VERSION = "0.4.0"
+FAULTLINE_VERSION = "0.5.0"
 FAULTLINE_INFO_URI = "https://github.com/KonathalaHariPreeth/FaultLine"
-PROMPT_CACHE_VERSION = "v2"
+SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
+PROMPT_CACHE_VERSION = "v3"
 
 CACHE_FILE = Path("ai_cache") / "scan_cache.json"
 
@@ -39,6 +41,24 @@ NON_CODE_EXTENSIONS = {
     ".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
     ".css", ".scss", ".less", ".xml", ".svg", ".csv", ".lock", ".env",
 }
+
+TEST_DIR_NAMES = {"tests", "test", "__tests__", "spec", "specs"}
+
+NON_BUG_PHRASES = (
+    "no bug found",
+    "no real bug",
+    "no bugs found",
+    "no fix required",
+    "no immediate fix",
+    "no action required",
+    "no changes needed",
+    "not a bug",
+    "not strictly a bug",
+    "not an actual bug",
+    "looks correct",
+    "logic seems sound",
+    "seems logically sound",
+)
 
 RISK_PATTERNS = [
     (re.compile(r"\b(eval|exec|subprocess|os\.system|shell\s*=\s*True|innerHTML|dangerouslySetInnerHTML)\b"), 6),
@@ -49,10 +69,11 @@ RISK_PATTERNS = [
 ]
 
 SCAN_SYSTEM_PROMPT = """You are a senior multi-language code auditor performing a strict bug scan.
-Analyze ONLY the provided source code and cross-file dependency snippets.
+Analyze ONLY the provided source code, file imports, and cross-file dependency snippets.
 Report REAL bugs only: logic errors, wrong units/math, off-by-one errors, null/None crashes,
 security vulnerabilities, race conditions, broken edge cases, or mismatched cross-file contracts.
-Do NOT report style nitpicks, formatting, missing docstrings, or speculative issues.
+Do NOT report style nitpicks, formatting, missing docstrings, hypothetical issues, or modules already listed under FILE IMPORTS.
+If a symbol has no concrete bug, do NOT include it in the array.
 
 Return ONLY a valid JSON array. If there are no real bugs, return [].
 Each object in the JSON array MUST have these keys:
@@ -223,7 +244,6 @@ def detect_git_changed_files(
     git_root = Path(top_out).resolve()
     changed_set: set[str] = set()
 
-    # Handle both normal repos and fresh repos with no commits yet
     head_rc, _, _ = _run_git(git_root, ["rev-parse", "--verify", base_ref])
     if head_rc == 0:
         rc_diff, out_diff, err_diff = _run_git(
@@ -258,7 +278,6 @@ def detect_git_changed_files(
             if line.strip():
                 changed_set.add(_normalize_rel_path(line))
 
-    # If the indexed folder is a subdirectory inside a larger Git repo, rebase paths
     rel_prefix = ""
     try:
         sub_rel = root.relative_to(git_root)
@@ -283,7 +302,6 @@ def detect_git_changed_files(
     for rel in normalized_changed:
         hit = scannable_lookup.get(rel)
         if hit is None:
-            # Fallback suffix match in case graph nodes store absolute paths
             for norm_s, orig_s in scannable_lookup.items():
                 if norm_s.endswith("/" + rel) or norm_s == rel:
                     hit = orig_s
@@ -338,6 +356,22 @@ def _group_nodes_by_file(graph: nx.DiGraph) -> dict[str, list[tuple[str, dict[st
     return cleaned
 
 
+def is_test_file(file_path: str) -> bool:
+    """Detect unit/integration test files by directory segment or filename convention."""
+    p = Path(file_path.replace("\\", "/"))
+    if any(part.lower() in TEST_DIR_NAMES for part in p.parts[:-1]):
+        return True
+    name = p.name.lower()
+    if name.startswith("test_") or name.endswith("_test.py"):
+        return True
+    if any(
+        name.endswith(sfx)
+        for sfx in (".test.js", ".test.ts", ".test.tsx", ".spec.js", ".spec.ts", ".spec.tsx")
+    ):
+        return True
+    return False
+
+
 def is_logic_code_file(file_path: str) -> bool:
     p = Path(file_path)
     if p.suffix.lower() in NON_CODE_EXTENSIONS:
@@ -366,7 +400,6 @@ def rank_files_by_risk(repo_state: Any, include_non_code: bool = False) -> list[
         if len(combined_code.strip()) < 40:
             continue
 
-        # 1. Cross-file CALLS connectivity from NetworkX
         cross_calls = 0
         for nid, _ in nodes:
             if nid in graph:
@@ -377,14 +410,11 @@ def rank_files_by_risk(repo_state: Any, include_non_code: bool = False) -> list[
                             cross_calls += 1
         score += min(cross_calls * 5, 25)
 
-        # 2. Bug-prone code patterns & logic density
         for pat, weight in RISK_PATTERNS:
             hits = len(pat.findall(combined_code))
             score += min(hits, 12) * weight
 
-        # Slightly de-prioritize test files unless explicitly chosen
-        low_path = fpath.lower()
-        if "test_" in low_path or "/tests/" in low_path or "\\tests\\" in low_path:
+        if is_test_file(fpath):
             score = max(1, score // 3)
 
         scored.append((fpath, score))
@@ -426,6 +456,64 @@ def clear_scan_cache() -> None:
         pass
 
 
+def _truncate_at_line_boundary(
+    code: str,
+    max_chars: int,
+    suffix: str = "\n# ... (remaining lines omitted)",
+) -> str:
+    """Truncate code strictly at a newline boundary so syntax is never sliced mid-statement."""
+    if len(code) <= max_chars:
+        return code
+    cut = code[:max_chars]
+    last_nl = cut.rfind("\n")
+    if last_nl > 0:
+        cut = cut[:last_nl]
+    return cut.rstrip() + suffix
+
+
+def _extract_file_imports(
+    repo_root: Path | None,
+    graph: nx.DiGraph,
+    file_path: str,
+    max_lines: int = 35,
+) -> str:
+    """Extract top-level import lines so chunked symbols don't trigger false missing-import alerts."""
+    raw_text = ""
+    if repo_root is not None:
+        candidate = repo_root / file_path
+        if candidate.is_file():
+            try:
+                raw_text = candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw_text = ""
+    if not raw_text:
+        for _, attrs in graph.nodes(data=True):
+            if attrs.get("node_type") == "file" and attrs.get("file_path") == file_path:
+                raw_text = _get_node_code(attrs)
+                break
+    if not raw_text:
+        return ""
+
+    import_lines: list[str] = []
+    in_multiline = False
+    for line in raw_text.splitlines()[:120]:
+        stripped = line.strip()
+        if in_multiline:
+            import_lines.append(line)
+            if ")" in stripped:
+                in_multiline = False
+        elif re.match(
+            r"^(import\s+|from\s+\S+\s+import\s+|use\s+|#include\s+|const\s+\w+\s*=\s*require\()",
+            stripped,
+        ):
+            import_lines.append(line)
+            if "(" in stripped and ")" not in stripped:
+                in_multiline = True
+        if len(import_lines) >= max_lines:
+            break
+    return "\n".join(import_lines)
+
+
 def _collect_cross_file_callees(
     graph: nx.DiGraph,
     file_path: str,
@@ -447,9 +535,7 @@ def _collect_cross_file_callees(
                 continue
             seen.add(target)
             sig = t_attrs.get("signature") or t_attrs.get("name", str(target))
-            code_preview = _get_node_code(t_attrs)
-            if len(code_preview) > 220:
-                code_preview = code_preview[:220] + "\n# ..."
+            code_preview = _truncate_at_line_boundary(_get_node_code(t_attrs), 260, suffix="\n# ...")
             snippets.append(
                 f"Callee: {target} (L{t_attrs.get('start_line', 1)}-L{t_attrs.get('end_line', 1)})\n"
                 f"Signature: {sig}\n{code_preview}"
@@ -464,7 +550,7 @@ def _collect_cross_file_callees(
 
 def _chunk_file_nodes(
     nodes: list[tuple[str, dict[str, Any]]],
-    max_chars: int = 2200,
+    max_chars: int = 2600,
 ) -> list[tuple[list[str], str]]:
     chunks: list[tuple[list[str], str]] = []
     cur_ids: list[str] = []
@@ -475,12 +561,11 @@ def _chunk_file_nodes(
         code = _get_node_code(attrs)
         if not code:
             continue
-        if len(code) > max_chars:
-            code = code[:max_chars] + "\n# ... truncated ..."
+        code = _truncate_at_line_boundary(code, max_chars)
         block = (
             f"### {attrs.get('node_type', 'symbol')}: {attrs.get('name', nid)} "
             f"(L{attrs.get('start_line', 1)}-L{attrs.get('end_line', 1)})\n"
-            f"```\n{code}\n```"
+            f"{FENCE}\n{code}\n{FENCE}"
         )
         if cur_parts and (cur_len + len(block) > max_chars):
             chunks.append((cur_ids, "\n\n".join(cur_parts)))
@@ -505,8 +590,7 @@ def _call_ollama(
         {"role": "system", "content": SCAN_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},
     ]
-    # Keep context tight (2048/3072) so 4B models stay inside 4GB VRAM with zero CPU spillover
-    ctx_size = 2048 if len(user_prompt) < 2800 else 3072
+    ctx_size = 2048 if len(user_prompt) < 2600 else 3072
     kwargs: dict[str, Any] = {
         "model": model_name,
         "messages": messages,
@@ -515,7 +599,7 @@ def _call_ollama(
         "options": {
             "temperature": 0.1,
             "num_ctx": ctx_size,
-            "num_predict": 900 if use_thinking else 550,
+            "num_predict": 1100 if use_thinking else 750,
         },
     }
 
@@ -547,12 +631,64 @@ def _normalize_severity(raw: str) -> str:
     return "Medium"
 
 
+def _is_non_bug_finding(title: str, explanation: str, fix: str) -> bool:
+    combined = f"{title} {explanation} {fix}".lower()
+    return any(phrase in combined for phrase in NON_BUG_PHRASES)
+
+
+def _salvage_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract complete JSON objects from a truncated JSON array response."""
+    decoder = json.JSONDecoder()
+    objs: list[dict[str, Any]] = []
+    idx = text.find("[")
+    pos = idx + 1 if idx != -1 else 0
+    while pos < len(text):
+        brace = text.find("{", pos)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, brace)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            pos = end
+        except json.JSONDecodeError:
+            pos = brace + 1
+    return objs
+
+
+def _dict_items_to_findings(items: list[Any], file_path: str) -> list[BugFinding]:
+    parsed: list[BugFinding] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "")).strip()
+        explanation = str(item.get("explanation", "")).strip()
+        fix = str(item.get("fix", "Inspect and patch the logic.")).strip()
+        if not title and not explanation:
+            continue
+        if _is_non_bug_finding(title, explanation, fix):
+            continue
+        parsed.append(
+            BugFinding(
+                file_path=file_path,
+                severity=_normalize_severity(str(item.get("severity", "Medium"))),
+                symbol=str(item.get("symbol", file_path.split("/")[-1])).strip(),
+                lines=str(item.get("lines", "L1")).strip(),
+                title=title or "Potential Bug Detected",
+                explanation=explanation,
+                fix=fix,
+                diff_patch=str(item.get("diff_patch", "") or "").strip(),
+            )
+        )
+    return parsed
+
+
 def _parse_findings(raw_text: str, file_path: str) -> list[BugFinding]:
     text = (raw_text or "").strip()
     if not text or text == "[]":
         return []
 
-    fenced = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", text)
+    fenced = re.search(rf"{FENCE}(?:json)?\s*(\[[\s\S]*?\])\s*{FENCE}", text)
     json_str = fenced.group(1) if fenced else None
     if json_str is None:
         start = text.find("[")
@@ -564,32 +700,25 @@ def _parse_findings(raw_text: str, file_path: str) -> list[BugFinding]:
         try:
             data = json.loads(json_str)
             if isinstance(data, list):
-                parsed: list[BugFinding] = []
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    title = str(item.get("title", "")).strip()
-                    explanation = str(item.get("explanation", "")).strip()
-                    if not title and not explanation:
-                        continue
-                    parsed.append(
-                        BugFinding(
-                            file_path=file_path,
-                            severity=_normalize_severity(str(item.get("severity", "Medium"))),
-                            symbol=str(item.get("symbol", file_path.split("/")[-1])).strip(),
-                            lines=str(item.get("lines", "L1")).strip(),
-                            title=title or "Potential Bug Detected",
-                            explanation=explanation,
-                            fix=str(item.get("fix", "Inspect and patch the logic.")).strip(),
-                            diff_patch=str(item.get("diff_patch", "") or "").strip(),
-                        )
-                    )
-                return parsed
+                return _dict_items_to_findings(data, file_path)
         except json.JSONDecodeError:
             pass
 
+    # Salvage any complete JSON objects if the LLM hit max tokens mid-array
+    salvaged = _salvage_json_objects(text)
+    if salvaged:
+        return _dict_items_to_findings(salvaged, file_path)
+
+    # Never wrap broken/truncated JSON output as an unstructured bug finding
+    stripped_low = text.lstrip().lower()
+    if stripped_low.startswith((f"{FENCE}json", "[", "{")):
+        return []
+
     lower = text.lower()
-    if any(phrase in lower for phrase in ("no bugs", "no real bugs", "no issues found", "looks clean")):
+    if any(
+        phrase in lower
+        for phrase in ("no bugs", "no real bugs", "no issues found", "looks clean", *NON_BUG_PHRASES)
+    ):
         return []
 
     return [
@@ -629,14 +758,17 @@ def run_full_repo_scan(
             scan_mode=scan_mode,
         )
 
+    repo_root = extract_repo_root(repo_state)
     grouped = _group_nodes_by_file(graph)
     if selected_files is None:
         target_files = list(grouped.keys())
     else:
         target_files = [f for f in selected_files if f in grouped]
 
+    imports_by_file: dict[str, str] = {}
     work_items: list[tuple[str, list[str], str]] = []
     for fpath in target_files:
+        imports_by_file[fpath] = _extract_file_imports(repo_root, graph, fpath)
         for node_ids, code_block in _chunk_file_nodes(grouped[fpath]):
             work_items.append((fpath, node_ids, code_block))
 
@@ -653,9 +785,16 @@ def run_full_repo_scan(
             if include_graph_context
             else ""
         )
-        prompt = f"FILE TO AUDIT: {fpath}\n\n{code_block}"
+        file_imports = imports_by_file.get(fpath, "")
+        prompt_parts = [f"FILE TO AUDIT: {fpath}"]
+        if file_imports:
+            prompt_parts.append(
+                f"FILE IMPORTS (already imported at top of file):\n{FENCE}\n{file_imports}\n{FENCE}"
+            )
+        prompt_parts.append(code_block)
         if cross_ctx:
-            prompt += f"\n\nCROSS-FILE DEPENDENCIES:\n{cross_ctx}"
+            prompt_parts.append(f"CROSS-FILE DEPENDENCIES:\n{cross_ctx}")
+        prompt = "\n\n".join(prompt_parts)
 
         cache_key = hashlib.sha256(
             f"{PROMPT_CACHE_VERSION}|{model_name}|think={use_thinking}|{prompt}".encode("utf-8")
@@ -714,6 +853,7 @@ def run_git_diff_scan(
     base_ref: str = "HEAD",
     include_untracked: bool = True,
     logic_files_only: bool = True,
+    include_tests: bool = False,
     include_graph_context: bool = True,
     use_thinking: bool = False,
     use_cache: bool = True,
@@ -740,6 +880,8 @@ def run_git_diff_scan(
     targets = diff_info["matched_scannable"]
     if logic_files_only:
         targets = [f for f in targets if is_logic_code_file(f)]
+    if not include_tests:
+        targets = [f for f in targets if not is_test_file(f)]
 
     if not targets:
         return RepoScanResult(
@@ -844,7 +986,7 @@ def build_sarif_report(result: RepoScanResult) -> str:
         sarif_results.append(entry)
 
     sarif_doc = {
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "$schema": SARIF_SCHEMA_URI,
         "version": "2.1.0",
         "runs": [
             {
@@ -904,6 +1046,6 @@ def build_markdown_report(result: RepoScanResult) -> str:
             ]
         )
         if b.diff_patch:
-            lines.extend(["", "```diff", b.diff_patch, "```"])
+            lines.extend(["", f"{FENCE}diff", b.diff_patch, FENCE])
         lines.append("")
     return "\n".join(lines)

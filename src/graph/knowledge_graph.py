@@ -126,6 +126,7 @@ class CodeKnowledgeGraph:
                 )
                 if target_id and target_id != node.node_id:
                     self.graph.add_edge(node.node_id, target_id, relation="CALLS")
+        _ingest_explicit_parsed_edges(self.graph, parsed_repo)
 
     @staticmethod
     def _match_module_to_file(module_path: str, file_by_module: dict[str, str]) -> str | None:
@@ -355,3 +356,42 @@ if __name__ == "__main__":
         print(f"\n--- 1-Hop Graph Expansion from '{demo_seed}' ---")
         for item in reloaded.get_neighbors([demo_seed], hops=1):
             print(f"  hop={item['hop']} ({item['via_relation']:10s}) {item['node_id']}")
+
+def _ingest_explicit_parsed_edges(graph: Any, parsed_repo: Any) -> None:
+    """Add explicit edges (e.g. from polyglot_parser) onto the NetworkX graph."""
+    path_to_file_nid: dict[str, str] = {}
+    for nid, attrs in graph.nodes(data=True):
+        fp = str(attrs.get("file_path") or "").replace("\\", "/").lstrip("./").strip()
+        ntype = str(attrs.get("node_type") or "").lower()
+        if fp and (ntype in ("file", "module") or fp not in path_to_file_nid):
+            path_to_file_nid[fp] = str(nid)
+
+    def _resolve_nid(raw_id: Any) -> str | None:
+        if not raw_id:
+            return None
+        s = str(raw_id)
+        if s in graph:
+            return s
+        norm = s.replace("\\", "/").lstrip("./").strip()
+        if norm in graph:
+            return norm
+        if norm in path_to_file_nid:
+            return path_to_file_nid[norm]
+        return None
+
+    for edge in getattr(parsed_repo, "edges", None) or []:
+        if isinstance(edge, tuple) and len(edge) >= 2:
+            raw_src, raw_dst = edge[0], edge[1]
+            rel = edge[2] if len(edge) >= 3 else "CALLS"
+        elif isinstance(edge, dict):
+            raw_src = edge.get("source") or edge.get("src") or edge.get("from_id")
+            raw_dst = edge.get("target") or edge.get("dst") or edge.get("to_id")
+            rel = edge.get("relation") or edge.get("edge_type") or "CALLS"
+        else:
+            raw_src = getattr(edge, "source", None) or getattr(edge, "src", None) or getattr(edge, "from_id", None)
+            raw_dst = getattr(edge, "target", None) or getattr(edge, "dst", None) or getattr(edge, "to_id", None)
+            rel = getattr(edge, "relation", None) or getattr(edge, "edge_type", None) or "CALLS"
+        src = _resolve_nid(raw_src)
+        dst = _resolve_nid(raw_dst)
+        if src and dst and src != dst and not graph.has_edge(src, dst):
+            graph.add_edge(src, dst, relation=str(rel).upper())

@@ -79,9 +79,9 @@ def resolve_repo_input(repo_input: str) -> Path:
     """Accept either a local directory path or a public GitHub HTTPS URL."""
     cleaned = repo_input.strip()
     if cleaned.startswith(("http://", "https://")):
-        repo_name = cleaned.rstrip("/").split("/")[-1]
-        repo_name = re.sub(r"\.git$", "", repo_name)
-        repo_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_name) or "cloned_repo"
+        parts = [seg for seg in cleaned.rstrip("/").removesuffix(".git").split("/") if seg]
+        raw_slug = "_".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
+        repo_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_slug).strip(".") or "cloned_repo"
         dest = CLONED_REPOS_DIR / repo_name
         if not dest.exists():
             result = subprocess.run(

@@ -375,3 +375,285 @@ def test_mcp_tool_helpers_triage_and_blast_radius(tmp_path: Path) -> None:
     br = tool_blast_radius(str(tmp_path), target="compute_ratio", max_depth=3)
     assert br["error"] is None
     assert any(n["name"] == "run" for n in br["impacted_nodes"])
+
+
+def test_pr_review_generates_markdown_comment_and_sarif(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git executable not installed")
+
+    from src.pr_reviewer import PR_COMMENT_MARKER
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
+
+    (tmp_path / "billing.py").write_text(
+        "def calc_fee(amount, pct):\n    return amount * pct\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.py").write_text(
+        "from billing import calc_fee\n\n"
+        "def charge(amount):\n    return calc_fee(amount, 0.05)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Create a feature branch and modify billing.py
+    subprocess.run(["git", "checkout", "-b", "feat/update-fee"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "billing.py").write_text(
+        "def calc_fee(amount, pct):\n    return amount / pct\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "billing.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "change fee formula"], cwd=tmp_path, check=True, capture_output=True)
+
+    out_md = tmp_path / "pr_comment.md"
+    out_sarif = tmp_path / "pr_review.sarif"
+    rc = cli.main(
+        [
+            "pr-review",
+            str(tmp_path),
+            "--base-ref",
+            "main",
+            "--out",
+            str(out_md),
+            "--sarif",
+            str(out_sarif),
+        ]
+    )
+    assert rc == 0
+    md_text = out_md.read_text(encoding="utf-8")
+    assert PR_COMMENT_MARKER in md_text
+    assert "billing.py" in md_text
+    assert "charge" in md_text
+
+    sarif_data = json.loads(out_sarif.read_text(encoding="utf-8"))
+    assert sarif_data["version"] == "2.1.0"
+def test_context_bundler_builds_diff_dossier_with_blast_radius(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git executable not installed")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
+
+    (tmp_path / "pricing.py").write_text(
+        "import math\n\ndef apply_discount(total, pct):\n    return total * (1 - pct)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "orders.py").write_text(
+        "from pricing import apply_discount\n\ndef finalize(total):\n    return apply_discount(total, 0.1)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    # Modify pricing.py in working tree
+    (tmp_path / "pricing.py").write_text(
+        "import math\n\ndef apply_discount(total, pct):\n    return total / pct\n",
+        encoding="utf-8",
+    )
+
+    out_md = tmp_path / "dossier.md"
+    rc = cli.main(
+        ["bundle", str(tmp_path), "--mode", "diff", "--base-ref", "HEAD", "--agent-mode", "--out", str(out_md)]
+    )
+    assert rc == 0
+    md = out_md.read_text(encoding="utf-8")
+    assert "FaultLine GraphRAG Code Review Dossier" in md
+    assert "pricing.py" in md
+    assert "finalize" in md
+    assert "import math" in md
+    assert "return total / pct" in md
+    assert "faultline apply-patch" in md
+
+
+def test_platform_setup_installs_and_removes_native_adapters(tmp_path: Path) -> None:
+    # Seed existing user content in AGENTS.md to verify non-destructive upsert
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text("# My Custom Project Rules\nKeep functions pure.\n", encoding="utf-8")
+
+    rc = cli.main(["setup", "all", str(tmp_path), "--base-ref", "main"])
+    assert rc == 0
+    assert (tmp_path / ".claude" / "commands" / "faultline.md").exists()
+    assert (tmp_path / ".agent" / "workflows" / "faultline.md").exists()
+    assert (tmp_path / ".opencode" / "commands" / "faultline.md").exists()
+
+    agents_text = agents.read_text(encoding="utf-8")
+    assert "Keep functions pure." in agents_text
+    assert "faultline bundle . --mode diff --base-ref main" in agents_text
+
+    rc_rm = cli.main(["setup", "all", str(tmp_path), "--remove"])
+    assert rc_rm == 0
+    assert not (tmp_path / ".claude" / "commands" / "faultline.md").exists()
+    assert not (tmp_path / ".agent" / "workflows" / "faultline.md").exists()
+    assert not (tmp_path / ".opencode" / "commands" / "faultline.md").exists()
+    assert "Keep functions pure." in agents.read_text(encoding="utf-8")
+    assert "faultline:start" not in agents.read_text(encoding="utf-8")
+
+
+def test_cli_apply_patch_verifies_and_reverts(tmp_path: Path) -> None:
+    (tmp_path / "math_ops.py").write_text("def inv(x):\n    return 1 / x\n", encoding="utf-8")
+    (tmp_path / "test_math_ops.py").write_text(
+        "from math_ops import inv\n\ndef test_zero():\n    assert inv(0) == 0.0\n",
+        encoding="utf-8",
+    )
+
+    good_patch = tmp_path / "good.diff"
+    good_patch.write_text("-    return 1 / x\n+    return 0.0 if x == 0 else 1 / x\n", encoding="utf-8")
+    assert cli.main(["apply-patch", str(tmp_path), "--file", "math_ops.py", "--patch-file", str(good_patch)]) == 0
+
+    bad_patch = tmp_path / "bad.diff"
+    bad_patch.write_text("-    return 0.0 if x == 0 else 1 / x\n+    return 999.0\n", encoding="utf-8")
+    assert cli.main(["apply-patch", str(tmp_path), "--file", "math_ops.py", "--patch-file", str(bad_patch)]) == 1
+    assert "if x == 0" in (tmp_path / "math_ops.py").read_text(encoding="utf-8")
+
+def test_studio_api_status_files_graph_and_bundle(tmp_path: Path) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    from src.studio_server import create_app
+
+    (tmp_path / "calc.py").write_text(
+        "def divide(a, b):\n    return a / b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runner.py").write_text(
+        "from calc import divide\n\ndef run_all(x):\n    return divide(x, 0)\n",
+        encoding="utf-8",
+    )
+
+    client = fastapi_testclient.TestClient(create_app(tmp_path))
+
+    st = client.get("/api/status")
+    assert st.status_code == 200
+    assert st.json()["nodes"] >= 2
+
+    fl = client.get("/api/files?mode=all")
+    assert fl.status_code == 200
+    paths = [item["file_path"] for item in fl.json()["files"]]
+    assert "calc.py" in paths
+
+    gr = client.get("/api/graph?focus=calc.py")
+    assert gr.status_code == 200
+    assert gr.json()["blast"]["query"] == "calc.py"
+
+    bd = client.post("/api/bundle", json={"mode": "files", "files": ["calc.py"]})
+    assert bd.status_code == 200
+    assert "calc.py" in bd.json()["markdown"]
+
+def test_studio_api_nn_graph_ask_and_benchmark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    import src.studio_server as studio_mod
+    from src.evaluation.benchmark import BenchmarkSummary, CaseMetrics
+    from src.retrieval.hybrid_retriever import RetrievalResult
+
+    (tmp_path / "calc.py").write_text(
+        "def divide(a, b):\n    return a / b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runner.py").write_text(
+        "from calc import divide\n\ndef run_all(x):\n    return divide(x, 0)\n",
+        encoding="utf-8",
+    )
+
+    app = studio_mod.create_app(tmp_path)
+    client = fastapi_testclient.TestClient(app)
+
+    # 1. /api/nn-graph (full + focused blast radius)
+    nn_full = client.get("/api/nn-graph")
+    assert nn_full.status_code == 200
+    full_data = nn_full.json()
+    assert full_data["mode"] == "repo"
+    assert len(full_data["nodes"]) >= 2
+
+    nn_focus = client.get("/api/nn-graph?focus=calc.py")
+    assert nn_focus.status_code == 200
+    focus_data = nn_focus.json()
+    assert focus_data["blast_mode"] is True
+    assert focus_data["initial_blast_id"] is not None
+
+    # 2. /api/ask (mocked retriever, verifies Query-Mode 4-layer neural graph payload)
+    seed_id = full_data["nodes"][0]["id"]
+
+    class _DummyRetriever:
+        def __init__(self, graph):
+            self.knowledge_graph = type("KG", (), {"graph": graph})()
+
+        def retrieve(self, query: str, **kwargs):
+            return RetrievalResult(
+                query=query,
+                mode="graphrag",
+                seed_ids=[seed_id],
+                expanded_ids=[],
+                contexts=[
+                    {
+                        "node_id": seed_id,
+                        "name": "divide",
+                        "node_type": "function",
+                        "file_path": "calc.py",
+                        "start_line": 1,
+                        "end_line": 2,
+                        "hop": 0,
+                        "via_relation": "SEED",
+                        "vector_score": 0.91,
+                        "rerank_score": 0.96,
+                    }
+                ],
+                stats={"seed_count": 1},
+            )
+
+    from cli import load_repo_state
+    from src.llm.repo_scanner import extract_nx_graph
+
+    g = extract_nx_graph(load_repo_state(tmp_path))
+    monkeypatch.setattr(studio_mod.StudioState, "get_retriever", lambda self: _DummyRetriever(g))
+
+    ask_resp = client.post("/api/ask", json={"query": "How does divide fail?", "use_llm": False})
+    assert ask_resp.status_code == 200
+    ask_json = ask_resp.json()
+    assert ask_json["nn_graph"]["mode"] == "query"
+    node_ids = {n["id"] for n in ask_json["nn_graph"]["nodes"]}
+    assert "__QUERY__" in node_ids
+    assert "__OUTPUT__" in node_ids
+    assert len(ask_json["contexts"]) == 1
+
+    # 3. /api/benchmark (mocked benchmark runner)
+    dummy_summary = BenchmarkSummary(
+        repo_path=str(tmp_path),
+        top_n=5,
+        hops=2,
+        num_cases=1,
+        vector_avg_recall=0.5,
+        graphrag_avg_recall=1.0,
+        vector_root_hit_rate=0.0,
+        graphrag_root_hit_rate=1.0,
+        vector_avg_mrr=0.0,
+        graphrag_avg_mrr=1.0,
+        vector_avg_latency_ms=10.0,
+        graphrag_avg_latency_ms=25.0,
+        cases=[
+            CaseMetrics(
+                case_id="C1",
+                title="Division by zero propagation",
+                root_cause_id=seed_id,
+                vector_recall=0.5,
+                graphrag_recall=1.0,
+                vector_root_hit=False,
+                graphrag_root_hit=True,
+                vector_root_rank=None,
+                graphrag_root_rank=1,
+                vector_mrr=0.0,
+                graphrag_mrr=1.0,
+                vector_latency_ms=10.0,
+                graphrag_latency_ms=25.0,
+            )
+        ],
+    )
+    import src.evaluation.benchmark as bench_mod
+
+    monkeypatch.setattr(studio_mod.StudioState, "get_benchmark_retriever", lambda self: _DummyRetriever(g))
+    monkeypatch.setattr(bench_mod, "run_benchmark", lambda **kwargs: dummy_summary)
+
+    bench_resp = client.post("/api/benchmark", json={"top_n": 5, "hops": 2})
+    assert bench_resp.status_code == 200
+    assert bench_resp.json()["graphrag_root_hit_rate"] == 1.0
